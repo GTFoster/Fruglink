@@ -132,7 +132,7 @@ mat_assym <- as.data.frame.matrix(table(dat$Frugivore_Species, dat$Plant_Species
 
 decomp <- svd(mat_assym)#run svd decomposition
 u <- decomp$u #extract first 3 axis
-v <- data.frame(decomp$v) #I think this is the right dimension?
+v <- data.frame(decomp$v) 
 
 plantsSVD <-data.frame(colnames(mat_assym), v[,1], v[,2], v[,3])
 colnames(plantsSVD) <- c("Plant_Species", "Psvd1", "Psvd2", "Psvd3")
@@ -218,7 +218,7 @@ In our main text results, for the 46 plant species and 2 bird species which did 
 
 
 
-![]("fig2_nopoly_col2.pdf")
+![]("fig2_nopoly_col2.png"){width=100%}
 
 **Figure S4:** Variable importance across all models as measure by Gini importance score *when species without full phylogenetic information are excluded*; color scheme is consistent with figure S3. As in the maintext,latent traits were consistently the most important variables for prediction. These were followed by continuous frugivore traits (body mass, gape size), and frugivore phylogenetic axes. Plant phylogenies and continuous trait information were generally less important for prediction than frugivore traits. Categorical plant traits (Lipid content, fruit color, growth form) were the least important variables for prediction.
 
@@ -372,7 +372,7 @@ performance1.1$ratio <- 1
 performance1.10$ratio <- 10
 
 ratioperf <- rbind(performance, performance1.1, performance1.10)
-save(ratioperf, file="performance_metrics_prevalence.RDA")
+#save(ratioperf, file="performance_metrics_prevalence.RDA")
 ```
 
 ```{r, eval=FALSE, echo=FALSE}
@@ -713,15 +713,15 @@ cor.test(x=widesuit$S_mean_1, y=widesuit$S_mean_3, method="spearman")
 Svals <- dplyr::group_by(suitout, Plant_Species, Frugivore_Species, model) %>% dplyr::summarise(., avgsuit=1-mean(S, na.rm=T), n=n()) #Change to the right scale (0 for unlikely link). 
 ```
 
-## In Defense of Latent Traits
+## Sensitivity of Latent Traits to Incomplete Sampling
 
-Latent traits are derived from the observed network, which is an incomplete sample of some underlying "true" network that we're trying to predict. We might expect the ability of latent features to effectively predict links to be different across networks with different sample completeness. Here, we, attempt to characterize that sensitiviy through a null model approach. 
+Latent traits are derived from the observed network, which is an incomplete sample of some underlying "true" network that we're trying to predict. We might expect the ability of latent features to effectively predict links to be different across networks with different sample completeness. Here, we, attempt to characterize that sensitivity through a null model approach. 
 
-The function below takes an arbitray number of plants, frugivores, and "true" links between them and simulates a network based on those characteristics. Each frugivore and plant species is assigned an abundance value randomly drawn from a lognormal distribution. Links are randomly assigned across all potential interactions according to the abundance of both potential partners. Links between abundant species are more likely than links between rare species. While a simplistic, neutral process, this graph generation feature recapitulates long-tailed degree distributions and asymmetric specialization patterns frequently observed in empirical networks. 
+The function below takes an arbitrary number of plants, frugivores, and "true" links between them and simulates a network based on those characteristics. Each frugivore and plant species is assigned an abundance value randomly drawn from a lognormal distribution. Links are randomly assigned across all potential interactions according to the abundance of both potential partners. Links between abundant species are more likely than links between rare species. While a simplistic, neutral process, this graph generation feature recapitulates long-tailed degree distributions and asymmetric specialization patterns frequently observed in empirical networks. 
 
 Given this "true" observed network, we perform single-value decomposition to create latent features, extracting the first three axes of variation for all nodes as in the main text. From these features we create a euclidean distance matrix that represents the pairwise distances of each intraguild node combination in the three-dimensional space defined by these three latent trait axes. The result is a `f\timesf` and a `p\timesp` distance matrix, where `f` and `p` are the number of frugivores and plants, respectively. 
 
-We then degrade this network, removing 50 links from the full set, again sampling non-randomly so that less abundant combinations of species are more likely to go unsampled. This serves to approximate an incomplete sampling process in an empirical system, where links between abundant partners are likely to be observed, but links between rare partners are more likely to be missed. We then repeat the process of single value decomposition and creation of an intriguild pairwise distance matrix. We then use spearman's rank correlations to compare the "true" distance matrix with that produced from the degraded network. If latent features are able to separate the ranks of most nodes even despite degradation, spearman's rank correlation should be high. However, if degrading the network severly alters node clustering, spearman's correlatio should be low between the true and observed distance matrices. By repeating this process across a range of degradation values (each time comparing back to the "true" network), we can start to characterize the sensitivity of latent features to incomplete sampling. 
+We then degrade this network, removing 50 links from the full set, again sampling non-randomly so that less abundant combinations of species are more likely to go unsampled. This serves to approximate an incomplete sampling process in an empirical system, where links between abundant partners are likely to be observed, but links between rare partners are more likely to be missed. We then repeat the process of single value decomposition and creation of an intriguild pairwise distance matrix. We then use spearman's rank correlations to compare the "true" distance matrix with that produced from the degraded network. If latent features are able to separate the ranks of most nodes even despite degradation, spearman's rank correlation should be high. However, if degrading the network severly alters node clustering, spearman's correlation should be low between the true and observed distance matrices. By repeating this process across a range of degradation values (each time comparing back to the "true" network), we can start to characterize the sensitivity of latent features to incomplete sampling. 
 
 
 
@@ -774,8 +774,8 @@ distcordecay <- function(n_plants = 100, n_frugivores = 50,
       temp <- interactions
       temp$obs <- 0
       temp$obs[sample(which(interactions$real == 1), size = n_links-loss, replace = FALSE, prob=interactions$AbundProd[which(interactions$real == 1)])] <- 1 
-      
-      mat_assym <- xtabs(obs ~ FrugivoreID + PlantID, data = temp) #Make adj matrix of observed subsample
+#Make adj matrix of observed subsample
+      mat_assym <- xtabs(obs ~ FrugivoreID + PlantID, data = temp)
       decomp <- svd(mat_assym) #perform decomposition
       u <- decomp$u
       v <- data.frame(decomp$v)
@@ -787,10 +787,11 @@ distcordecay <- function(n_plants = 100, n_frugivores = 50,
       
       pdistemp <- dist(plantsSVD[,2:4], diag=T, upper=T, method="euclidean") #Create distance matrices
       fdistemp <- dist(frugSVD[,2:4], diag=T, upper=T, method="euclidean")
-      pcor <- cor(pdistrue,pdistemp, method="spearman") #correlate our real distance matrices with our simulated subsets
+      #correlate our real distance matrices with our simulated subsets
+      pcor <- cor(pdistrue,pdistemp, method="spearman") 
       fcor <- cor(fdistrue,fdistemp, method="spearman")
-      
-      ret <- data.frame(loss=loss,plantcor=pcor, frugcor=fcor) #grab our correlations
+      #grab our correlations
+      ret <- data.frame(loss=loss,plantcor=pcor, frugcor=fcor)
       output <- rbind(ret, output)
       #print(paste(loss, "complete"))
     }
@@ -821,8 +822,8 @@ decaysum <- dplyr::group_by(decayfull, loss) %>% dplyr::summarise(., mnplantcor=
                                                                   sfrugcor=sd(frugcor),
                                                                   nron=length(unique(run)))
 
-min(decaysum$loss[decaysum$mnplantcor<0.75])/3643
-min(decaysum$loss[decaysum$mnfrugcor<0.75])/3643
+#min(decaysum$loss[decaysum$mnplantcor<0.75])/3643
+#min(decaysum$loss[decaysum$mnfrugcor<0.75])/3643
 
 ```
 
@@ -862,9 +863,7 @@ dev.off()
 
 We also are interested in the ability of latent features to cpature neutral processes given the aforementioned feature of incomplete sampling. Below, we simulate a number of "true" networks where attatchment is again only a function of species abundances drawn from a lognormal distribution. 
 
-
-Below, we load in our analysis function from the main text. 
-```{r, eval=FALSE}
+```{r, echo=FALSE, eval=FALSE}
 #First load in our analysis function from the maintext
 woodedWalk_NoSplit <- function(dat, FrugTraits, PlantTraits, class_balancing=FALSE, balance_ratio=3, output_type="rfobject"){
   if((output_type %in% c("rfobject", "predictions"))==FALSE){
@@ -906,9 +905,10 @@ woodedWalk_NoSplit <- function(dat, FrugTraits, PlantTraits, class_balancing=FAL
 
 ```
 
-Next, we create a situation where empirical networks using the generation process outlined above. We also here define a sampling rate, specifying the number of links observed in addition to the number of true links. 
+Next, we create a situation where empirical networks are generated using the generation process outlined above, and we again only observe a portion of the "true" links. We define a sampling rate, where we specify the number of observed links. 
 
-We use singular value decomposition on the osberved network, and use those features to inform a random forest model trained on the observed positive interactions and enough background points to create a 25% prevalence. We evaluate this model through AUC on the held-out positive links as well as enough new background points to again acheive a 25% prevalence on the test set. 
+
+We use singular value decomposition on this observed network, and use those features to inform a random forest model trained on the observed positive interactions and enough background points to create a 25% prevalence. We evaluate this model through AUC on the held-out positive links as well as enough new background points to again achieve a 25% prevalence on the test set. 
 
 
 
@@ -934,10 +934,10 @@ run_latent_trait_skewsamp_simulation <- function(n_plants = 100, n_frugivores = 
   Y
   
   if(aundweightsamp==T){ # Degrade the network by hiding some links AGAIN ABUNDANCE SAMPLING
-  interactions$obs[sample(which(interactions$real == 1), size = n_observed, replace = FALSE, prob=interactions$AbundProd[which(interactions$real == 1)])] <- 1 #Correctly get n_observed BASED ON ABUND
+  interactions$obs[sample(which(interactions$real == 1), size = n_observed, replace = FALSE, prob=interactions$AbundProd[which(interactions$real == 1)])] <- 1 #Correctly get n_observed based on abundance
   }
   if(aundweightsamp==F){ # Degrade the network by hiding some links RANDOM SAMPLING
-  interactions$obs[sample(which(interactions$real == 1), size = n_observed, replace = FALSE)] <- 1 #Correctly get n_observed BASED ON ABUND
+  interactions$obs[sample(which(interactions$real == 1), size = n_observed, replace = FALSE)] <- 1 
   }
   
   interactions$obs[is.na(interactions$obs)] <- 0
@@ -967,8 +967,9 @@ run_latent_trait_skewsamp_simulation <- function(n_plants = 100, n_frugivores = 
   #Add in some other missed 0's as a background ratio
   test$combo <- paste(test$FrugivoreID, test$PlantID, sep = "-") #create unifying column
   interactions$combo <- paste(interactions$FrugivoreID, interactions$PlantID, sep = "-")
-  train <- filter(interactions, !combo %in% test$combo) #training is everything left (should this be re-evaluated?)
-  # Rename for woodedWalk
+  #training is everything left
+  train <- filter(interactions, !combo %in% test$combo) 
+  # Rename for woodedWalk function
   train <- rename(train, Frugivore_Species = FrugivoreID, Plant_Species = PlantID)
   test  <- rename(test, Frugivore_Species = FrugivoreID, Plant_Species = PlantID)
   
@@ -990,7 +991,7 @@ run_latent_trait_skewsamp_simulation <- function(n_plants = 100, n_frugivores = 
 ```
 
 
-Below, we simulate this process across a variety of a) graph sizes, b) connectance values of the "true" graph, c) sampling completeness values, in order to characterize the potential of latent traits for prediction across this parameter space. This neutral case represents the absolute simplest case in which latent features may be useful. The only factor impacting species' probabilities to interact are their abundances, while in real systems there may be many unmeasured factors impacting interaction structures which latent features may be able to detect. It is however a useful investigation into how latent features might change across this parameter space. 
+Below, we simulate this process across a variety of a) graph sizes, b) connectance values of the "true" graph, c) sampling completeness values, in order to characterize the potential of latent traits for prediction across this parameter space. This neutral case represents the *absolute simplest* case in which latent features may be useful. The only factors impacting species' probability of interacting are their respective abundances, while in real systems there may be many unmeasured factors impacting interaction structures which latent features may be able to detect. It is however a useful investigation into how latent features might change across this parameter space. The results of these simulations are found below. 
 
 ```{r, echo=FALSE, eval=FALSE}
 gsizes <- data.frame(f=c(25,50,100),p=c(50,100,200))
