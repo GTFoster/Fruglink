@@ -2,7 +2,9 @@
 title: "Reorganized Analysis"
 author: "Grant Foster"
 date: "7/13/2022"
-output: html_document
+output:
+  pdf_document: default
+  html_document: default
 ---
 
 ```{r setup, include=FALSE}
@@ -141,7 +143,7 @@ birds <- dplyr::filter(dat, Frug_Class=="Aves")
 
 
 
-Bien Phylogeny contains 646 out of 787 total plants. By including species with congenerics into our tree as randomly assigned polytomies within the genus, we can add an additional 46 species. 
+Bien Phylogeny contains 646 out of 787 total plants. By including species with congenerics into our tree as randomly assigned polytomies within the genus, we can add an additional 46 species. (See supplement for results when we instead include these species-TLDR it's the same)
 ```{r}
 nas <- dplyr::filter(birds, is.na(c1PlDecomp)==TRUE) %>% dplyr::select(., Plant_Species) %>% unique() #Plant species that don't occur in our tree
 
@@ -187,7 +189,7 @@ mat_assym <- as.data.frame.matrix(table(dat$Frugivore_Species, dat$Plant_Species
 
 decomp <- svd(mat_assym)#run svd decomposition
 u <- decomp$u #extract first 3 axis
-v <- data.frame(decomp$v) #I think this is the right dimension?
+v <- data.frame(decomp$v) 
 
 plantsSVD <-data.frame(colnames(mat_assym), v[,1], v[,2], v[,3])
 colnames(plantsSVD) <- c("Plant_Species", "Psvd1", "Psvd2", "Psvd3")
@@ -215,9 +217,6 @@ f_traits <- c("Frug_Body_Mass","Frug_Mean_Gape_Size", "Frugivory_score")
 f_latent <- c("Fsvd1", "Fsvd2", "Fsvd3")
 ```
 
-```{r}
-500%/%5
-```
 
 ## 2. Set up Randomforest
 
@@ -243,6 +242,7 @@ getAccurate_in <- function(test, threshold=0.5){
 		m=deparse(substitute(rfob)) #return the name of your rfob input
   ))
 }
+save(birds, file="Data.nosync/interactions_cleaned.rda")
 ```
 
 
@@ -251,7 +251,7 @@ RF methods-Test-Train Split
 ```{r}
 #'Our main analysis function. 
 #'
-#'@dat Your input dataframe. Each row should be a frugivore-plant interaction, with columns of continous traits of those plants and frugivores. 
+#'@dat Your input dataframe. Each row should be a frugivore-plant interaction, with columns of continuous traits of those plants and frugivores. 
 #'@FrugTraits Vectors of characters. Each entry should correspond to the name of a column in the "dat" argument with associated data
 #'@PlantTraits Vectors of characters. Each entry should correspond to the name of a column in the "dat" argument with associated data
 #'@class_balancing Boolean. To help alleviate the class-imbalances inherent to ecological data, gives the option to filter the training dataset. If TRUE, non-interactions are filtered so that the training data has a ratio of at least 1:@balance_ratio.
@@ -262,7 +262,7 @@ RF methods-Test-Train Split
 #'
 
 
-woodedWalk <- function(dat, FrugTraits, PlantTraits, class_balancing=FALSE, balance_ratio=3, returnTestTrain=FALSE, output_type="performance"){
+woodedWalk_CV <- function(dat, FrugTraits, PlantTraits, class_balancing=FALSE, balance_ratio=3, returnTestTrain=FALSE, output_type="performance"){
   #Set up our data into a fully expanded edgelist
   require(tidyr)
   dat$real <- 1 #make a new column denoting all of these edges are real; important when we expand out to all pairwise connections later
@@ -305,13 +305,45 @@ woodedWalk <- function(dat, FrugTraits, PlantTraits, class_balancing=FALSE, bala
     train <- full_real_both[sample_IDs,]
   }
 
+  ################# Incorporated based on advice from Dr. Pedro Peres-Neto.
+  if(("Fsvd1" %in% FrugTraits)){ #Check if you're using svd (no use calculating new features if not)
+    train_mat <- as.data.frame.matrix(table(full_real_both$Frugivore_Species, full_real_both$Plant_Species)) #create empty training matrix
+    train_mat[train_mat==1] <- 0 #start from all 0's
+
+
+  for (i in 1:nrow(train)) { 
+    train_mat[train$Frugivore_Species[i], train$Plant_Species[i]] <- as.numeric(train$real[i])-1 #Assign only 1's to interactions within the training set
+  }
+  
+  decomp <- svd(train_mat)#run svd decomposition ON TRAINING DATA ONLY
+  u <- decomp$u #extract first 3 axis
+  v <- data.frame(decomp$v) 
+  
+  plantsSVD <-data.frame(colnames(train_mat), v[,1], v[,2], v[,3])
+  colnames(plantsSVD) <- c("Plant_Species", "Psvd1.subset", "Psvd2.subset", "Psvd3.subset") #new names based on the subset values
+  frugSVD <- data.frame(colnames(t(train_mat)), u[,1], u[,2], u[,3])
+  colnames(frugSVD) <- c("Frugivore_Species", "Fsvd1.subset", "Fsvd2.subset", "Fsvd3.subset")
+  
+  train <- left_join(train, plantsSVD, by="Plant_Species") #rejoin our new features
+  test <- left_join(test, plantsSVD, by="Plant_Species")
+  train <- left_join(train, frugSVD, by="Frugivore_Species")
+  test <- left_join(test, frugSVD, by="Frugivore_Species")
+  test_full <- test
+  train_full <- train
+  
+  train <- dplyr::select(train, -Psvd1, -Psvd2, -Psvd3, -Fsvd1, -Fsvd2, -Fsvd3) #remove the original svd features
+  test <- dplyr::select(test, -Psvd1, -Psvd2, -Psvd3, -Fsvd1, -Fsvd2, -Fsvd3) #remove the original svd features
+  }
+
+  ################# END OF NEW SECTION
+  
   rf<-randomForest::randomForest(real ~. -Frugivore_Species - Plant_Species, data=train, ntree=100)
   trainROC <- roc(train$real,rf$votes[,2])
   predictions <- stats::predict(rf, newdata=test, type="prob")
   test$S <- predictions[,2]
   
   if(returnTestTrain==TRUE){
-    model=list(rfModel=rf, test=test, train=train)
+    model=list(rfModel=rf, test=test_full, train=train_full)
   }
   if(returnTestTrain==FALSE){
     model<- rf
@@ -324,13 +356,17 @@ woodedWalk <- function(dat, FrugTraits, PlantTraits, class_balancing=FALSE, bala
   if(output_type=="rfobject"){
   return(model)
   }
+  if(output_type=="testobs-only"){
+  model=list(test=test_full, train=train_full)
+  return(model)
+  }
   if((output_type %in% c("rfobject", "performance"))==FALSE){
-    stop("Invalid output_type: choices are performance or rfobject")
+    stop("Invalid output_type: choices are performance, rfobject, testobs-only")
   }
 }
 ```
 
-Same RF framework as above, but this time don't perform a test train split
+Same RF framework as above, but this time don't perform a test train split (instead apply on entire data)
 ```{r}
 woodedWalk_NoSplit <- function(dat, FrugTraits, PlantTraits, class_balancing=FALSE, balance_ratio=3, output_type="rfobject"){
   if((output_type %in% c("rfobject", "predictions"))==FALSE){
@@ -374,7 +410,7 @@ woodedWalk_NoSplit <- function(dat, FrugTraits, PlantTraits, class_balancing=FAL
 
 ## 3. Run Randomforest on Test-train split w/Replicates
 Run 100 times! By default this is set to eval=FALSE in order to reduce overall runtime, but to run it just change to TRUE. (The output object is included below)
-```{r, eval=False}
+```{r, eval=FALSE}
 split_output <- list()
 for(i in 1:100){
     nas <- birds[gsub(" ", "_", birds$Frugivore_Species) %in%  Bird_trees[[round(i)]]$tip.label==FALSE,] %>% dplyr::select(., Frugivore_Species)  %>% unique() #Extract Bird taxa that don't occur in our tree
@@ -396,13 +432,13 @@ for(i in 1:100){
   frug_PhyEig$Frugivore_Species <- gsub(pattern="_", replace=" ", x=frug_PhyEig$Frugivore_Species) 
   birds_temp <- left_join(birds, frug_PhyEig, by="Frugivore_Species") #Make a new object that includes our phylo information
   
-  rebalancedRF_Phy <- woodedWalk(birds_temp, FrugTraits = c(f_phylo), PlantTraits = c(p_phylo), class_balancing = TRUE)
-  rebalancedRF_Traits <- woodedWalk(birds_temp, FrugTraits = c(f_traits), PlantTraits = c(p_traits), class_balancing = TRUE, )
-  rebalancedRF_Latent <- woodedWalk(birds_temp, FrugTraits = c(f_latent), PlantTraits = c(p_latent), class_balancing = TRUE)
-  rebalancedRF_PhyTraits <- woodedWalk(birds_temp, FrugTraits = c(f_phylo, f_traits), PlantTraits = c(p_phylo, p_traits), class_balancing = TRUE)
-  rebalancedRF_TraitsLatent <- woodedWalk(birds_temp, FrugTraits = c(f_latent, f_traits), PlantTraits = c(p_latent, p_traits), class_balancing = TRUE)
-  rebalancedRF_PhyLatent <- woodedWalk(birds_temp, FrugTraits = c(f_latent, f_phylo), PlantTraits = c(p_latent, p_phylo), class_balancing = TRUE)
-  rebalancedRF_Trio <- woodedWalk(birds_temp, FrugTraits = c(f_phylo, f_latent, f_traits), PlantTraits = c(p_phylo, p_latent, p_traits), class_balancing = TRUE)
+  rebalancedRF_Phy <- woodedWalk_CV(birds_temp, FrugTraits = c(f_phylo), PlantTraits = c(p_phylo), class_balancing = TRUE)
+  rebalancedRF_Traits <- woodedWalk_CV(birds_temp, FrugTraits = c(f_traits), PlantTraits = c(p_traits), class_balancing = TRUE, )
+  rebalancedRF_Latent <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent), PlantTraits = c(p_latent), class_balancing = TRUE)
+  rebalancedRF_PhyTraits <- woodedWalk_CV(birds_temp, FrugTraits = c(f_phylo, f_traits), PlantTraits = c(p_phylo, p_traits), class_balancing = TRUE)
+  rebalancedRF_TraitsLatent <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent, f_traits), PlantTraits = c(p_latent, p_traits), class_balancing = TRUE)
+  rebalancedRF_PhyLatent <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent, f_phylo), PlantTraits = c(p_latent, p_phylo), class_balancing = TRUE)
+  rebalancedRF_Trio <- woodedWalk_CV(birds_temp, FrugTraits = c(f_phylo, f_latent, f_traits), PlantTraits = c(p_phylo, p_latent, p_traits), class_balancing = TRUE)
   
   temp <- list(Phy=rebalancedRF_Phy, 
                Traits=rebalancedRF_Traits,
@@ -417,7 +453,7 @@ for(i in 1:100){
 }
 
 
-save(split_output, file="Data.nosync/Results/ttsplitReplicateRF_withJ.Rda")
+save(split_output, file="Data.nosync/Results/ttsplitReplicateRF_withJ_CV.Rda")
 ```
 
 
@@ -516,10 +552,11 @@ save(rf_output, file="Data.nosync/Results/fullReplicateRF_rfobs.Rda")
 ```
 
 Loading in the results of the above analyses #CHANGE BACK TO TRUE
-```{r, eval=FALSE}
+```{r, eval=TRUE}
 load("Data.nosync/Results/fullReplicateRF_predicts.Rda")
 load("Data.nosync/Results/fullReplicateRF_rfobs.Rda")
-load("Data.nosync/FullData/ttsplitReplicateRF_withJ.Rda")
+#load("Data.nosync/FullData/ttsplitReplicateRF_withJ.Rda")
+load("Data.nosync/Results/ttsplitReplicateRF_withJ_CV.Rda")
 ```
 
 
@@ -551,6 +588,9 @@ performanceSummary <- performance %>% dplyr::group_by(., model) %>% dplyr::summa
                                                                                 avg_mrse=mean(mrse), sd_mrse=sd(mrse),
                                                                                 avg_H=mean(H), sd_H=sd(H))
 performanceSummary
+
+pairwise.t.test(x=performance$auc, g=as.factor(performance$model))
+pairwise.t.test(x=performance$mrse, g=as.factor(performance$model))
 ```
 
 Calculate 
@@ -830,7 +870,7 @@ corrplot::corrplot(corr.matrix_unreal, type = "lower", diag=T, order = "AOE", ma
 
 Some different visualizations of these corplots. 
 ```{r, eval=FALSE}
-pdf(file="ESA_Figs/CorrPlots.pdf", width=8.5, height=11)
+#pdf(file="ESA_Figs/CorrPlots.pdf", width=8.5, height=11)
 par(mfrow = c(2, 2), oma=c(0,0,2,0))
 corrplot::corrplot(spear.matrix_full, type = "lower", diag=T, main="Spearman: All Links", mar=c(0,0,2,0), method="ellipse")
 corrplot::corrplot(corr.matrix_full, type = "lower", diag=T, main="Pearson: All Links", mar=c(0,0,2,0), method="ellipse")
@@ -843,7 +883,8 @@ corrplot::corrplot(corr.matrix_full, type = "lower", diag=T, main="Pearson: All 
 corrplot::corrplot(spear.matrix_unreal, type = "lower", diag=T, main="Spearman: Unobserved Links", mar=c(0,0,2,0), method="ellipse")
 corrplot::corrplot(corr.matrix_unreal, type = "lower", diag=T, main="Pearson: Unobserved Links", mar=c(0,0,2,0), method="ellipse")
 
-dev.off()
+
+#dev.off()
 
 
 #pdf(file="ESA_Figs/MixedCorrPlots.pdf", width=8.5, height=9.2)
@@ -885,8 +926,8 @@ Below is the plot as it appears in the figure
 ```{r}
 #pdf(file="Figures/SpearmanCorplot_nolab.pdf", width=9, height=5)
 par(mfrow = c(1, 2), oma=c(0,0,2,0))
-corrplot::corrplot(spear.matrix_full, type = "lower", diag=T, main="A)", mar=c(0,0,2,0), method="ellipse", cl.ratio=0.1)
-corrplot::corrplot(spear.matrix_unreal, type = "lower", diag=T, main="B)", mar=c(0,0,2,0), method="ellipse", cl.ratio=0.1)
+corrplot::corrplot(spear.matrix_full, type = "lower", diag=T, main="A)", mar=c(0,0,2,0), method="ellipse", cl.ratio=0.1, tl.col = "black")
+corrplot::corrplot(spear.matrix_unreal, type = "lower", diag=T, main="B)", mar=c(0,0,2,0), method="ellipse", cl.ratio=0.1, tl.col = "black")
 #dev.off()
 ```
 
@@ -956,5 +997,113 @@ median(table(birds$Frugivore_Species))
 table(birds$Frugivore_Species)[names(table(birds$Frugivore_Species)) %in% topbirds]
 median(table(birds$Frugivore_Species)[names(table(birds$Frugivore_Species)) %in% topbirds])
 
+```
+
+
+```{r}
+set.seed(1)
+testtemp <- NULL
+traintemp <- NULL
+for(i in 1:100){
+  rebalanced_FeatureComp <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent), PlantTraits = c(p_latent), class_balancing = TRUE, output_type = "testobs-only")
+
+  testtemp <- rbind(testtemp, rebalanced_FeatureComp[['test']])
+}
+
+plot(testtemp$Fsvd3, testtemp$Fsvd3.subset)
+plot(traintemp$Psvd1, traintemp$Psvd1.subset)
+
+ggplot(testtemp, aes(x=Fsvd1, y=Fsvd1.subset))+
+  geom_point()+
+  theme_classic()+
+  stat_smooth(method="lm")+ 
+  geom_abline(intercept = 0, slope = 1)
+
+ggplot(testtemp, aes(x=Fsvd2, y=Fsvd2.subset))+
+  geom_point()+
+  theme_classic()+
+  stat_smooth(method="lm")+ 
+  geom_abline(intercept = 0, slope = 1)
+
+ggplot(testtemp, aes(x=Fsvd3, y=Fsvd3.subset))+
+  geom_point()+
+  theme_classic()+
+  stat_smooth(method="lm")+ 
+  geom_abline(intercept = 0, slope = 1)
+
+ggplot(testtemp, aes(x=abs(Fsvd3), y=abs(Fsvd3.subset)))+
+  geom_point()+
+  theme_classic()+
+  stat_smooth(method="lm")+ 
+  geom_abline(intercept = 0, slope = 1)
+```
+
+```{r}
+library(dplyr)
+library(tidyr)
+
+df_long <- testtemp %>%
+  pivot_longer(
+    cols = c(Fsvd1:Fsvd3.subset),   # all columns you want to pivot
+    names_to = "variable",
+    values_to = "value"
+  )
+
+df_subset <- dplyr::filter(df_long, grepl("subset", variable)==T)
+df_subset$variable <- substr(df_subset$variable, 1,5)
+df_subset <- dplyr::rename(df_subset, "subset_value"="value")
+df_long <- dplyr::filter(df_long, grepl("subset", variable)==F)
+
+long <- left_join(df_long, df_subset, by=c("Frugivore_Species", "Plant_Species", "real", "variable")) %>% unique()
+```
+
+```{r}
+smallplot <- function(df, var, xval=0, yval=0){
+  temp <- dplyr::filter(df, variable==var)
+  txt <- cor.test(temp$value, temp$subset_value)
+  
+  ggplot(temp, aes(x=value, y=subset_value))+
+  geom_point()+
+  theme_classic()+
+  stat_smooth(method="lm")+ 
+  geom_abline(intercept = 0, slope = 1)+
+  annotate(
+    "text", label = round(txt$estimate, 3),
+    x = xval, y =yval, size = 8, colour = "red"
+  )+
+  xlab("Entire Network")+
+  ylab("Training Set")+
+  ggtitle(var)
+}
+
+absmallplot <- function(df, var, xval=0, yval=0){
+  temp <- dplyr::filter(df, variable==var)
+   txt <- cor.test(abs(temp$value), abs(temp$subset_value))
+  ggplot(temp, aes(x=abs(value), y=abs(subset_value)))+
+  geom_point()+
+  theme_classic()+
+  stat_smooth(method="lm")+ 
+  geom_abline(intercept = 0, slope = 1)+
+  annotate(
+    "text", label = round(txt$estimate, 3),
+    x = xval, y =yval, size = 8, colour = "red"
+  )
+}
+
+
+f1  <- smallplot(long, var="Fsvd1", xval=0.01, yval=0.3)
+f2  <- smallplot(long, var="Fsvd2", xval=-0.2, yval=0.25)
+f3  <- smallplot(long, var="Fsvd3", xval=0, yval=0.35)
+f4 <- absmallplot(long, var="Fsvd3", xval=0.01, yval=0.45)
+
+
+p1  <- smallplot(long, var="Psvd1", xval=0.01, yval=0.3)
+p2  <- smallplot(long, var="Psvd2", xval=-0.15, yval=0.25)
+p3  <- smallplot(long, var="Psvd3", xval=0, yval=0.35)
+p4 <- absmallplot(long, var="Psvd3", xval=0.01, yval=0.45)
+```
+
+```{r}
+gridExtra::grid.arrange(f1, f2, f3, f4, nrow=2)
 ```
 
