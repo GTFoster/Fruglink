@@ -551,11 +551,13 @@ for(i in 1:100){
 save(rf_output, file="Data.nosync/Results/fullReplicateRF_rfobs.Rda")
 ```
 
-Loading in the results of the above analyses #CHANGE BACK TO TRUE
+Loading in the results of the above analyses
 ```{r, eval=TRUE}
-load("Data.nosync/Results/fullReplicateRF_predicts.Rda")
-load("Data.nosync/Results/fullReplicateRF_rfobs.Rda")
-#load("Data.nosync/FullData/ttsplitReplicateRF_withJ.Rda")
+#load("Data.nosync/Results/fullReplicateRF_predicts.Rda")
+
+#The below object is too large to upload to figshare, but with the seed set interested parties should be able to recreate it on their personal computers.
+#load("Data.nosync/Results/fullReplicateRF_rfobs.Rda")
+#load("Data.nosync/FullData/ttsplitReplicateRF_withJ.Rda") #Pre-review Version
 load("Data.nosync/Results/ttsplitReplicateRF_withJ_CV.Rda")
 ```
 
@@ -599,7 +601,7 @@ Variable Importance for Composite Model
 #' Summarize Gini impurity score across one-hot encoded variables
 #' Does this by created a weighted mean impurity score, where weight is based on frequency of the variable
 #'
-#' @citation I DID NOT WRITE THIS CODE! Credit to Max Ghenis on Stack Overflow 
+#' @citation Credit to Max Ghenis on Stack Overflow 
 #' https://stats.stackexchange.com/questions/92419/relative-importance-of-a-set-of-predictors-in-a-random-forests-classification-in
 #' 
 #' @param rf.obj Random forest object you want to compute variable importance for
@@ -625,7 +627,7 @@ var.share <- function(rf.obj, members) {
 
 
 
-```{r}
+```{r, eval=FALSE}
 output <- rf_output
 temp <- NULL
 for(i in 1:100){
@@ -744,6 +746,7 @@ save(varimporSummary, file="Data.nosync/VarImportSummary.Rda")
 
 
 ```{r}
+load(file="Data.nosync/VarImportSummary.Rda")
 levels(varimporSummary$trait)[match("p_latent1",levels(varimporSummary$trait))] <- "Plant SVD: Axis 1"
 levels(varimporSummary$trait)[match("p_latent2",levels(varimporSummary$trait))] <- "Plant SVD: Axis 2"
 levels(varimporSummary$trait)[match("p_latent3",levels(varimporSummary$trait))] <- "Plant SVD: Axis 3"
@@ -816,8 +819,6 @@ ggplot(data=varimporSummary, aes(y=trait2, x=avg, fill=model))+geom_col(position
 ```
 Look at the correlation between model predicted link suitabilities. This data is used to generate figure 3 from the manuscript. 
 
-
-#CHANGE BACK TO FALSE
 ```{r, eval=F}
 #Extracting all predictions from all replicates takes a while-saved as an output object for conenience
 fullnetworkPredicts <- NULL
@@ -966,7 +967,7 @@ OptimalThresh_Sum <- pred %>% dplyr::group_by(., model) %>% dplyr::summarise(., 
 
 OptimalThresh_Prop <- OptimalThresh_Sum
 stuff <- NULL
-for(i in 1:7){
+for(i in 1:7){OptimalThresh_Prop
   temp <- OptimalThresh_Prop[i,2:5]/sum(OptimalThresh_Prop[i,2:5])
   stuff <- rbind(stuff, temp)
 }
@@ -990,120 +991,16 @@ time <- tictoc::toc()
 
 Including a bit of exploration of our top models. 
 ```{r}
+x <- pred %>% dplyr::select(., model, Frugivore_Species, Plant_Species, combo, real, scaled_avg) %>% pivot_wider(., names_from=model, values_from=scaled_avg) %>% dplyr::filter(., real==0)
+
+
 top <- dplyr::filter(x, Trio>quantile(x$Trio, .9995, na.rm=T))
 topbirds <- unique(sub("-.*", "", top$combo))
 
 median(table(birds$Frugivore_Species))
 table(birds$Frugivore_Species)[names(table(birds$Frugivore_Species)) %in% topbirds]
 median(table(birds$Frugivore_Species)[names(table(birds$Frugivore_Species)) %in% topbirds])
-
 ```
 
 
-```{r}
-set.seed(1)
-testtemp <- NULL
-traintemp <- NULL
-for(i in 1:100){
-  rebalanced_FeatureComp <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent), PlantTraits = c(p_latent), class_balancing = TRUE, output_type = "testobs-only")
-
-  testtemp <- rbind(testtemp, rebalanced_FeatureComp[['test']])
-}
-
-plot(testtemp$Fsvd3, testtemp$Fsvd3.subset)
-plot(traintemp$Psvd1, traintemp$Psvd1.subset)
-
-ggplot(testtemp, aes(x=Fsvd1, y=Fsvd1.subset))+
-  geom_point()+
-  theme_classic()+
-  stat_smooth(method="lm")+ 
-  geom_abline(intercept = 0, slope = 1)
-
-ggplot(testtemp, aes(x=Fsvd2, y=Fsvd2.subset))+
-  geom_point()+
-  theme_classic()+
-  stat_smooth(method="lm")+ 
-  geom_abline(intercept = 0, slope = 1)
-
-ggplot(testtemp, aes(x=Fsvd3, y=Fsvd3.subset))+
-  geom_point()+
-  theme_classic()+
-  stat_smooth(method="lm")+ 
-  geom_abline(intercept = 0, slope = 1)
-
-ggplot(testtemp, aes(x=abs(Fsvd3), y=abs(Fsvd3.subset)))+
-  geom_point()+
-  theme_classic()+
-  stat_smooth(method="lm")+ 
-  geom_abline(intercept = 0, slope = 1)
-```
-
-```{r}
-library(dplyr)
-library(tidyr)
-
-df_long <- testtemp %>%
-  pivot_longer(
-    cols = c(Fsvd1:Fsvd3.subset),   # all columns you want to pivot
-    names_to = "variable",
-    values_to = "value"
-  )
-
-df_subset <- dplyr::filter(df_long, grepl("subset", variable)==T)
-df_subset$variable <- substr(df_subset$variable, 1,5)
-df_subset <- dplyr::rename(df_subset, "subset_value"="value")
-df_long <- dplyr::filter(df_long, grepl("subset", variable)==F)
-
-long <- left_join(df_long, df_subset, by=c("Frugivore_Species", "Plant_Species", "real", "variable")) %>% unique()
-```
-
-```{r}
-smallplot <- function(df, var, xval=0, yval=0){
-  temp <- dplyr::filter(df, variable==var)
-  txt <- cor.test(temp$value, temp$subset_value)
-  
-  ggplot(temp, aes(x=value, y=subset_value))+
-  geom_point()+
-  theme_classic()+
-  stat_smooth(method="lm")+ 
-  geom_abline(intercept = 0, slope = 1)+
-  annotate(
-    "text", label = round(txt$estimate, 3),
-    x = xval, y =yval, size = 8, colour = "red"
-  )+
-  xlab("Entire Network")+
-  ylab("Training Set")+
-  ggtitle(var)
-}
-
-absmallplot <- function(df, var, xval=0, yval=0){
-  temp <- dplyr::filter(df, variable==var)
-   txt <- cor.test(abs(temp$value), abs(temp$subset_value))
-  ggplot(temp, aes(x=abs(value), y=abs(subset_value)))+
-  geom_point()+
-  theme_classic()+
-  stat_smooth(method="lm")+ 
-  geom_abline(intercept = 0, slope = 1)+
-  annotate(
-    "text", label = round(txt$estimate, 3),
-    x = xval, y =yval, size = 8, colour = "red"
-  )
-}
-
-
-f1  <- smallplot(long, var="Fsvd1", xval=0.01, yval=0.3)
-f2  <- smallplot(long, var="Fsvd2", xval=-0.2, yval=0.25)
-f3  <- smallplot(long, var="Fsvd3", xval=0, yval=0.35)
-f4 <- absmallplot(long, var="Fsvd3", xval=0.01, yval=0.45)
-
-
-p1  <- smallplot(long, var="Psvd1", xval=0.01, yval=0.3)
-p2  <- smallplot(long, var="Psvd2", xval=-0.15, yval=0.25)
-p3  <- smallplot(long, var="Psvd3", xval=0, yval=0.35)
-p4 <- absmallplot(long, var="Psvd3", xval=0.01, yval=0.45)
-```
-
-```{r}
-gridExtra::grid.arrange(f1, f2, f3, f4, nrow=2)
-```
 
