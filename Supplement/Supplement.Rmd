@@ -162,6 +162,8 @@ plant_PhyEig$Plant_Species <- gsub(pattern="_", replace=" ", x=plant_PhyEig$Plan
 birds_temp <- left_join(birds_temp, plant_PhyEig, by="Plant_Species")
 ```
 
+
+
 ```{r, echo=FALSE}
 p_phylo <- c("c1PlDecomp", "c2PlDecomp", "c3PlDecomp", "c4PlDecomp")
 p_traits <- c("fruit_diameter", "Fruit_color", "Plant_Form", "Lipid_Score")
@@ -170,6 +172,7 @@ p_latent <- c("Psvd1", "Psvd2", "Psvd3")
 f_phylo <- c("fc1", "fc2", "fc3")
 f_traits <- c("Frug_Body_Mass","Frug_Mean_Gape_Size", "Frugivory_score")
 f_latent <- c("Fsvd1", "Fsvd2", "Fsvd3")
+
 
 
 counTable <- data.frame(model=c("Latent", "Phy", "Traits", "PhyLatent", "PhyTraits", "TraitsLatent", "Trio"), 
@@ -203,6 +206,7 @@ counTable <- data.frame(model=c("Latent", "Phy", "Traits", "PhyLatent", "PhyTrai
              
              length(unique(dplyr::filter_at(birds_temp, vars(c(p_latent, p_traits, p_phylo, f_phylo, f_latent, f_traits)), all_vars(!is.na(.)))$Plant_Species))
            ))
+birds_temp <- dplyr::select(birds_temp, -fc1, -fc2, -fc3) #reset so we can add our frugivores again later based on individual trees
 ```
 **Table S1:** Number of interactions, unique bird species, and unique plant species used in each model. Incomplete modeling cases were dropped from each model; the remaining number of complete cases was shown below. 
 ```{r}
@@ -212,37 +216,531 @@ kable(counTable, col.names = c("Model", "Number of Links", "Number of Bird speci
 ## Impact of Phylogenetic Imputation
 In our main text results, for the 46 plant species and 2 bird species which did not appear in the appropriate phylogenies but did have congenerics, we randomly assigned those species to be a polytomy within their parent genera. When these species are excluded from the analysis, our results are still qualitatively indistinguishable. Below are versions of the three main-text figures with those 48 species removed from the network. 
 
-![]("fig1_nopoly_col2.pdf")
+```{r, echo=FALSE}
+#'Load in our Our main analysis function. 
+#'
+#'@dat Your input dataframe. Each row should be a frugivore-plant interaction, with columns of continuous traits of those plants and frugivores. 
+#'@FrugTraits Vectors of characters. Each entry should correspond to the name of a column in the "dat" argument with associated data
+#'@PlantTraits Vectors of characters. Each entry should correspond to the name of a column in the "dat" argument with associated data
+#'@class_balancing Boolean. To help alleviate the class-imbalances inherent to ecological data, gives the option to filter the training dataset. If TRUE, non-interactions are filtered so that the training data has a ratio of at least 1:@balance_ratio.
+#'@balance_ratio Numeric Value "n".If class_balancing==TRUE, filters non-observed observations so that the training data set has a ratio of at least 1:n. Defaults to 1:3 (25%). 
+#'@returnTestTrain Boolean. If TRUE, includes the test and train dataframes in the output list object. If FALSE, these are discarded
+#'@output_type Character. Options are "performance", which returns performance metrics of resulting model (accuracy, auc, mrse, Hmeasure, maximum thresh of Youden's J), and "rfobject", which returns the entire rfobject. This can be large.
+#'
+#'
 
-**Figure S3:** Summary performance metrics of all 7 models *when species without full phylogenetic information are excluded*, as measured by area under the receiver operating characteristic curve (AUC) and root mean squared error (RMSE); highest performing models for each metric are outlined in black. Mean metric values are presented from 100 replicates of each model structure alongside standard deviation. As in the main text, model discriminatory power between links and non-links is maximized by including latent structural features, with the inclusion of trait, phylogenetic information, or both actually slightly decreasing discriminatory power. However, inclusion of trait and phylogenetic information, while not improving AUC, does increase overall model accuracy as measured by mean root squared error.
+
+woodedWalk_CV <- function(dat, FrugTraits, PlantTraits, class_balancing=FALSE, balance_ratio=3, returnTestTrain=FALSE, output_type="performance"){
+  #Set up our data into a fully expanded edgelist
+  require(tidyr)
+  dat$real <- 1 #make a new column denoting all of these edges are real; important when we expand out to all pairwise connections later
+  dat <- dplyr::filter_at(dat, vars(c(FrugTraits, PlantTraits)), all_vars(!is.na(.))) #make sure we have data for all our predictors
+  dat <- dplyr::select_at(dat, vars(c(Frugivore_Species, Plant_Species, real, FrugTraits, PlantTraits))) #Select our relevant predictors
+  dat %<>% unique(.) #Make sure we only have unique entries
+  full_L <- tidyr::expand(dat, Frugivore_Species, Plant_Species) #Expand to include all possible pairwise plant-frugivore interactions.
+  full_real <- dplyr::select(dat, Frugivore_Species, Plant_Species, real) %>% left_join(full_L, ., by = c("Frugivore_Species", "Plant_Species")) #notating which of our edges in this expanded data are real 
+  full_real$real[is.na(full_real$real)==TRUE] <- 0
+
+  full_real_frugs <- dat[,c("Frugivore_Species", FrugTraits)] %>% unique() %>% left_join(full_real, ., by="Frugivore_Species") #Add in our frugivore traits
+
+  full_real_both <- dat[,c("Plant_Species", PlantTraits)] %>% unique() %>% left_join(full_real_frugs, ., by="Plant_Species") #add in our plant traits
+  
+  full_real_both$real <- as.factor(full_real_both$real)
+  
+  if(class_balancing==TRUE){
+    # Subsample our edgelist
+    ones <- full_real_both %>% dplyr::filter(., real==1)
+    #one_IDs <- sample(round(nrow(ones)*0.8), replace=F)
+    #testOnes <- ones[-one_IDs,]
+    #trainOnes <- ones[one_IDs,]
+    
+    zeroes <- full_real_both %>% dplyr::filter(., real==0)
+    zero_IDs <- sample(x=1:nrow(zeroes), size=nrow(ones)*balance_ratio, replace=F) #Ratio of train to test 1:3
+    keptZeroes <- zeroes[zero_IDs,]
+    
+    #nrow(rbind(trainZeroes, testZeroes, trainOnes, testOnes)) == nrow(full_real_both) #Making sure we're not losing anything
+    balanced <- rbind(ones, keptZeroes)
+    
+    balanced_IDs <- sample(x=1:nrow(balanced),size=round(nrow(balanced)*0.8), replace=F) #subsample out 80% of our edges. 
+    test <- balanced[-c(balanced_IDs),] #assign 0% train set
+    train <- balanced[balanced_IDs,] #assign 80% train set
+  }
+    
+  if(class_balancing==FALSE){
+       # Just Subsample our edgelist as is-don't do any balancing
+    sample_IDs <- sample(x=1:nrow(full_real_both), size=round(nrow(full_real_both)*0.8), replace=F) #subsample out 80% of our edges. 
+    test <- full_real_both[-sample_IDs,] #assign 80% train set
+    train <- full_real_both[sample_IDs,]
+  }
+
+  ################# Incorporated based on advice from Dr. Pedro Peres-Neto.
+  if(("Fsvd1" %in% FrugTraits)){ #Check if you're using svd (no use calculating new features if not)
+    train_mat <- as.data.frame.matrix(table(full_real_both$Frugivore_Species, full_real_both$Plant_Species)) #create empty training matrix
+    train_mat[train_mat==1] <- 0 #start from all 0's
+
+
+  for (i in 1:nrow(train)) { 
+    train_mat[train$Frugivore_Species[i], train$Plant_Species[i]] <- as.numeric(train$real[i])-1 #Assign only 1's to interactions within the training set
+  }
+  
+  decomp <- svd(train_mat)#run svd decomposition ON TRAINING DATA ONLY
+  u <- decomp$u #extract first 3 axis
+  v <- data.frame(decomp$v) 
+  
+  plantsSVD <-data.frame(colnames(train_mat), v[,1], v[,2], v[,3])
+  colnames(plantsSVD) <- c("Plant_Species", "Psvd1.subset", "Psvd2.subset", "Psvd3.subset") #new names based on the subset values
+  frugSVD <- data.frame(colnames(t(train_mat)), u[,1], u[,2], u[,3])
+  colnames(frugSVD) <- c("Frugivore_Species", "Fsvd1.subset", "Fsvd2.subset", "Fsvd3.subset")
+  
+  train <- left_join(train, plantsSVD, by="Plant_Species") #rejoin our new features
+  test <- left_join(test, plantsSVD, by="Plant_Species")
+  train <- left_join(train, frugSVD, by="Frugivore_Species")
+  test <- left_join(test, frugSVD, by="Frugivore_Species")
+  test_full <- test
+  train_full <- train
+  
+  train <- dplyr::select(train, -Psvd1, -Psvd2, -Psvd3, -Fsvd1, -Fsvd2, -Fsvd3) #remove the original svd features
+  test <- dplyr::select(test, -Psvd1, -Psvd2, -Psvd3, -Fsvd1, -Fsvd2, -Fsvd3) #remove the original svd features
+  }
+
+  ################# END OF NEW SECTION
+  
+  rf<-randomForest::randomForest(real ~. -Frugivore_Species - Plant_Species, data=train, ntree=100)
+  trainROC <- roc(train$real,rf$votes[,2])
+  predictions <- stats::predict(rf, newdata=test, type="prob")
+  test$S <- predictions[,2]
+  
+  if(returnTestTrain==TRUE){
+    model=list(rfModel=rf, test=test_full, train=train_full)
+  }
+  if(returnTestTrain==FALSE){
+    model<- rf
+  }
+  
+  if(output_type=="performance"){
+    output <- getAccurate_in(test)
+  return(output)
+  }
+  if(output_type=="rfobject"){
+  return(model)
+  }
+  if(output_type=="testobs-only"){
+  model=list(test=test_full, train=train_full)
+  return(model)
+  }
+  if(output_type=="importance-only"){
+    model=rf$importance
+  return(model)
+  }
+  if((output_type %in% c("rfobject", "performance", "testobs-only","importance-only"))==FALSE){
+    stop("Invalid output_type: choices are performance, rfobject, testobs-only","importance-only")
+  }
+}
+```
+
+```{r, echo=FALSE, eval=FALSE}
+#Below, we load in our cleaned interaction data a rerun our main text analysis without polytomies
+
+getAccurate_in <- function(test, threshold=0.5){
+  require(ROCR); require(hmeasure)
+  
+  rOC <- roc(data=test, response=real, predictor=S)
+  auc <- rOC$auc
+  J <- rOC$sensitivities + rOC$specificities-1
+  maxJ <- rOC$thresholds[which.max(J)]
+  hmeas <- hmeasure::HMeasure(true.class=test$real, scores=test$S)$metrics$H
+	mrse <- sqrt(sum((test$S-as.numeric(test$real))^2))
+	acc <- max(unlist(ROCR::performance(ROCR::prediction(test$S,test$real),'acc')@y.values))
+	
+  return(list(
+		acc=acc,
+		auc=auc,
+		mrse=mrse,
+		H=hmeas,
+		maxJ=maxJ,
+		m=deparse(substitute(rfob)) #return the name of your rfob input
+  ))
+}
+load(file="../Data.nosync/interactions_cleaned.rda")
+
+p_phylo <- c("c1PlDecomp", "c2PlDecomp", "c3PlDecomp", "c4PlDecomp")
+p_traits <- c("fruit_diameter", "fruit_length", "tree","liana", "palm", "scrub", "yellow", "red", "black", "brown", "green", "Lipid_Score")
+p_latent <- c("Psvd1", "Psvd2", "Psvd3")
+
+f_phylo <- c("fc1", "fc2", "fc3")
+f_traits <- c("Frug_Body_Mass","Frug_Mean_Gape_Size", "Frugivory_score")
+f_latent <- c("Fsvd1", "Fsvd2", "Fsvd3")
+
+
+dat <- birds
+set.seed(1)
+perfout <- list()
+for(i in 1:100){
+  ult_birdTree <- force.ultrametric(Bird_trees[[round(i)]]) #Our tree should already be ultrametric, but just in case
+  #Set up Phylogeny
+  frug_litter <- PVR::PVRdecomp(phy=ult_birdTree, type="newick", scale=TRUE) #Now, we no longer add back in congenerics as polytomies
+  frug_PhyEig <-data.frame(ult_birdTree$tip.label, frug_litter@Eigen$vectors[,1:3]) #take first three vectors and make them a dataframe
+  colnames(frug_PhyEig) <- c("Frugivore_Species", "fc1", "fc2", "fc3")
+  frug_PhyEig$Frugivore_Species <- gsub(pattern="_", replace=" ", x=frug_PhyEig$Frugivore_Species) 
+  birds_temp <- left_join(dat, frug_PhyEig, by="Frugivore_Species") #Make a new object that includes our phylo information
+  
+  rebalancedRF_Phy <- woodedWalk_CV(birds_temp, FrugTraits = c(f_phylo), PlantTraits = c(p_phylo), class_balancing = TRUE, balance_ratio = 1, output_type = "performance")
+  rebalancedRF_Traits <- woodedWalk_CV(birds_temp, FrugTraits = c(f_traits), PlantTraits = c(p_traits), class_balancing = TRUE, balance_ratio = 1 , output_type = "performance")
+  rebalancedRF_Latent <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent), PlantTraits = c(p_latent), class_balancing = TRUE, balance_ratio = 1, output_type = "performance")
+  rebalancedRF_PhyTraits <- woodedWalk_CV(birds_temp, FrugTraits = c(f_phylo, f_traits), PlantTraits = c(p_phylo, p_traits), class_balancing = TRUE, balance_ratio = 1, output_type = "performance")
+  rebalancedRF_TraitsLatent <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent, f_traits), PlantTraits = c(p_latent, p_traits), class_balancing = TRUE, balance_ratio = 1, output_type = "performance")
+  rebalancedRF_PhyLatent <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent, f_phylo), PlantTraits = c(p_latent, p_phylo), class_balancing = TRUE, balance_ratio = 1, output_type = "performance")
+  rebalancedRF_Trio <- woodedWalk_CV(birds_temp, FrugTraits = c(f_phylo, f_latent, f_traits), PlantTraits = c(p_phylo, p_latent, p_traits), class_balancing = TRUE, balance_ratio = 1, output_type = "performance")
+  
+  temp <- list(Phy=rebalancedRF_Phy, 
+               Traits=rebalancedRF_Traits,
+               Latent=rebalancedRF_Latent,
+               PhyTraits=rebalancedRF_PhyTraits,
+               TraitsLatent=rebalancedRF_TraitsLatent,
+               PhyLatent=rebalancedRF_PhyLatent,
+               Trio=rebalancedRF_Trio,
+               run=i
+               )
+  perfout[[i]] <- temp
+  print(paste(i, " complete out of 100", sep=""))
+}
+
+save(perfout, file="../Data.nosync/Results/Performance_CV_noPolytomies.rda")
+```
+
+
+```{r, eval=FALSE, echo=FALSE}
+#Extract performance metrics
+performance <- NULL
+for(i in 1:100){
+  performance <- NULL
+  for(i in 1:100){
+    for(j in 1:7){
+      temp <- data.frame(model=names(perfout[[i]])[j],
+                            run=i,
+                            acc=perfout[[i]][[j]]$acc,
+                            auc=perfout[[i]][[j]]$auc,
+                            mrse=perfout[[i]][[j]]$mrse,
+                            H=perfout[[i]][[j]]$H)
+      performance <- rbind(performance, temp)
+    }
+  }
+}
+
+
+performanceSummary <- performance %>% dplyr::group_by(., model) %>% dplyr::summarise(avg_acc=mean(acc), sd_acc=sd(acc),
+                                                                                avg_auc=mean(auc), sd_auc=sd(auc),
+                                                                                avg_mrse=mean(mrse), sd_mrse=sd(mrse),
+                                                                                avg_H=mean(H), sd_H=sd(H))
+performanceSummary %>% dplyr::select(., model, avg_mrse, sd_mrse)
+
+pairwise.t.test(x=performance$auc, g=as.factor(performance$model))
+pairwise.t.test(x=performance$mrse, g=as.factor(performance$model))
+```
+
+
+![]("ReplicatePerformance_CV_NoPolytomies.pdf")
+
+**Figure S3:** Summary performance metrics of all 7 models *when species without full phylogenetic information are excluded*, as measured by area under the receiver operating characteristic curve (AUC) and root mean squared error (RMSE); highest performing models for each metric are outlined in dashed (AUC) or dotted lines (RMSE). Mean metric values are presented from 100 replicates of each model structure alongside standard deviation. As in the main text, model discriminatory power between links and non-links is maximized by including latent structural features, with the inclusion of trait, phylogenetic information, or both actually slightly decreasing discriminatory power. However, inclusion of trait and phylogenetic information, while not improving AUC, does increase overall model accuracy as measured by mean root squared error. Pairwise \emph{t}-test adjusted for multiple comparisons showed no significant difference between the discriminatory power of the highest performing models (Trio, PhyLatent, $p=0.24$)
 
 
 
-![]("fig2_nopoly_col2.png"){width=100%}
+```{r, echo=FALSE, eval=FALSE}
+#Below, we load in our cleaned interaction data a rerun our main text analysis without polytomies
+load(file="../Data.nosync/interactions_cleaned.rda")
+
+p_phylo <- c("c1PlDecomp", "c2PlDecomp", "c3PlDecomp", "c4PlDecomp")
+p_traits <- c("fruit_diameter", "fruit_length", "tree","liana", "palm", "scrub", "yellow", "red", "black", "brown", "green", "Lipid_Score")
+p_latent <- c("Psvd1", "Psvd2", "Psvd3")
+
+f_phylo <- c("fc1", "fc2", "fc3")
+f_traits <- c("Frug_Body_Mass","Frug_Mean_Gape_Size", "Frugivory_score")
+f_latent <- c("Fsvd1", "Fsvd2", "Fsvd3")
+
+
+dat <- birds
+set.seed(1)
+rfobout <- list()
+for(i in 1:100){
+  ult_birdTree <- force.ultrametric(Bird_trees[[round(i)]]) #Our tree should already be ultrametric, but just in case
+  #Set up Phylogeny
+  frug_litter <- PVR::PVRdecomp(phy=ult_birdTree, type="newick", scale=TRUE) #Now, we no longer add back in congenerics as polytomies
+  frug_PhyEig <-data.frame(ult_birdTree$tip.label, frug_litter@Eigen$vectors[,1:3]) #take first three vectors and make them a dataframe
+  colnames(frug_PhyEig) <- c("Frugivore_Species", "fc1", "fc2", "fc3")
+  frug_PhyEig$Frugivore_Species <- gsub(pattern="_", replace=" ", x=frug_PhyEig$Frugivore_Species) 
+  birds_temp <- left_join(dat, frug_PhyEig, by="Frugivore_Species") #Make a new object that includes our phylo information
+  
+  rebalancedRF_Phy <- woodedWalk_CV(birds_temp, FrugTraits = c(f_phylo), PlantTraits = c(p_phylo), class_balancing = TRUE, balance_ratio = 1, output_type = "rfobject")
+  rebalancedRF_Traits <- woodedWalk_CV(birds_temp, FrugTraits = c(f_traits), PlantTraits = c(p_traits), class_balancing = TRUE, balance_ratio = 1 , output_type = "rfobject")
+  rebalancedRF_Latent <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent), PlantTraits = c(p_latent), class_balancing = TRUE, balance_ratio = 1, output_type = "rfobject")
+  rebalancedRF_PhyTraits <- woodedWalk_CV(birds_temp, FrugTraits = c(f_phylo, f_traits), PlantTraits = c(p_phylo, p_traits), class_balancing = TRUE, balance_ratio = 1, output_type = "rfobject")
+  rebalancedRF_TraitsLatent <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent, f_traits), PlantTraits = c(p_latent, p_traits), class_balancing = TRUE, balance_ratio = 1, output_type = "rfobject")
+  rebalancedRF_PhyLatent <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent, f_phylo), PlantTraits = c(p_latent, p_phylo), class_balancing = TRUE, balance_ratio = 1, output_type = "rfobject")
+  rebalancedRF_Trio <- woodedWalk_CV(birds_temp, FrugTraits = c(f_phylo, f_latent, f_traits), PlantTraits = c(p_phylo, p_latent, p_traits), class_balancing = TRUE, balance_ratio = 1, output_type = "rfobject")
+  
+  temp <- list(Phy=rebalancedRF_Phy, 
+               Traits=rebalancedRF_Traits,
+               Latent=rebalancedRF_Latent,
+               PhyTraits=rebalancedRF_PhyTraits,
+               TraitsLatent=rebalancedRF_TraitsLatent,
+               PhyLatent=rebalancedRF_PhyLatent,
+               Trio=rebalancedRF_Trio,
+               run=i
+               )
+  rfobout[[i]] <- temp
+  print(paste(i, " complete out of 100", sep=""))
+}
+
+save(rfobout, file="../Data.nosync/Results/rfob_CV_noPolytomies.rda")
+```
+
+
+```{r, echo=FALSE, eval=FALSE}
+#' Summarize Gini impurity score across one-hot encoded variables
+#' Does this by created a weighted mean impurity score, where weight is based on frequency of the variable
+#'
+#' @citation I DID NOT WRITE THIS CODE! Credit to Max Ghenis on Stack Overflow 
+#' https://stats.stackexchange.com/questions/92419/relative-importance-of-a-set-of-predictors-in-a-random-forests-classification-in
+#' 
+#' @param rf.obj Random forest object you want to compute variable importance for
+#' @param groups a list, where each element is a character vector of rownames you want to combine
+#' 
+#' @return A 1 dimensional array, where rownames are the groups of variables and associated values are weighted average importance values (accoring to Gini coefficient)
+#' 
+group.importance <- function(rf.obj, groups) {
+var.share <- function(rf.obj, members) {
+  count <- table(rf.obj$forest$bestvar)[-1]
+  names(count) <- names(rf.obj$forest$ncat)
+  share <- count[members] / sum(count[members])
+  return(share)
+}
+  var.imp <- as.matrix(sapply(groups, function(g) {
+    sum(randomForest::importance(rf.obj, 2)[g, ]*var.share(rf.obj, g))
+  }))
+  colnames(var.imp) <- "MeanDecreaseGini"
+  return(var.imp)
+}
+
+
+#Extract variables from cross-validated version
+output <- rfobout
+temp <- NULL
+for(i in 1:100){
+  # Phy
+temp <- rbind(temp, data.frame(giniDec=rfobout[[i]]$Phy$importance, model="Phy", run=i, trait=c("FrugPhy1", "FrugPhy2", "FrugPhy3", "Plantphy1", "Plantphy2", "Plantphy3","Plantphy4")))
+
+
+ # Traits
+traitstemp <- group.importance(rf.obj=rfobout[[i]]$Traits, groups=list(
+                growthform=c("tree","liana", "palm", "scrub"), 
+               fruitcolor=c("yellow", "red", "black", "brown", "green"),
+               LipidScore=c("Lipid_Score"),
+               fruit_diameter=c("fruit_diameter"),
+               fruit_length=c("fruit_length"),
+              Frug_Body_Mass="Frug_Body_Mass",
+              Frug_Mean_Gape_Size="Frug_Mean_Gape_Size",
+              FrugScore="Frugivory_score")
+               )
+temp <- rbind(temp, data.frame(giniDec=traitstemp, model="Traits", run=i, trait=rownames(traitstemp)))
+rm(traitstemp)
+ #Latent
+
+latenttemp <- group.importance(rf.obj=output[[i]]$TraitsLatent, groups=list(
+              p_latent1="Psvd1.subset",
+              p_latent2="Psvd2.subset",
+              p_latent3="Psvd3.subset",
+              f_latent1="Fsvd1.subset",
+              f_latent2="Fsvd2.subset",
+              f_latent3="Fsvd3.subset"))
+
+temp <- rbind(temp, data.frame(giniDec=latenttemp, model="Latent", run=i, trait=rownames(latenttemp)))
+
+rm(latenttemp)
+ #PhyTraits
+phytraitstemp <- group.importance(rf.obj=output[[i]]$PhyTraits, groups=list(
+                growthform=c("tree","liana", "palm", "scrub"), 
+               fruitcolor=c("yellow", "red", "black", "brown", "green"),
+               LipidScore=c("Lipid_Score"),
+               fruit_diameter=c("fruit_diameter"),
+               fruit_length=c("fruit_length"),
+              Frug_Body_Mass="Frug_Body_Mass",
+              Frug_Mean_Gape_Size="Frug_Mean_Gape_Size",
+              FrugScore="Frugivory_score",
+              FrugPhy1="fc1",
+              FrugPhy2="fc2",
+              FrugPhy3="fc3",
+              Plantphy1="c1PlDecomp",
+              Plantphy2="c2PlDecomp",
+              Plantphy3="c3PlDecomp",
+              Plantphy4="c4PlDecomp"))
+temp <- rbind(temp, data.frame(giniDec=phytraitstemp, model="PhyTraits", run=i, trait=rownames(phytraitstemp)))
+rm(phytraitstemp)
+ #TraitsLatent
+traitslatenttemp <- group.importance(rf.obj=output[[i]]$TraitsLatent, groups=list(
+                growthform=c("tree","liana", "palm", "scrub"), 
+               fruitcolor=c("yellow", "red", "black", "brown", "green"),
+               LipidScore=c("Lipid_Score"),
+               fruit_diameter=c("fruit_diameter"),
+               fruit_length=c("fruit_length"),
+              Frug_Body_Mass="Frug_Body_Mass",
+              Frug_Mean_Gape_Size="Frug_Mean_Gape_Size",
+              FrugScore="Frugivory_score",
+              p_latent1="Psvd1.subset",
+              p_latent2="Psvd2.subset",
+              p_latent3="Psvd3.subset",
+              f_latent1="Fsvd1.subset",
+              f_latent2="Fsvd2.subset",
+              f_latent3="Fsvd3.subset"))
+
+temp <- rbind(temp, data.frame(giniDec=traitslatenttemp, model="TraitsLatent", run=i, trait=rownames(traitslatenttemp)))
+rm(traitslatenttemp)
+ #PhyLatent
+phylatenttemp <- group.importance(rf.obj=output[[i]]$PhyLatent, groups=list(
+              p_latent1="Psvd1.subset",
+              p_latent2="Psvd2.subset",
+              p_latent3="Psvd3.subset",
+              f_latent1="Fsvd1.subset",
+              f_latent2="Fsvd2.subset",
+              f_latent3="Fsvd3.subset",
+              FrugPhy1="fc1",
+              FrugPhy2="fc2",
+              FrugPhy3="fc3",
+              Plantphy1="c1PlDecomp",
+              Plantphy2="c2PlDecomp",
+              Plantphy3="c3PlDecomp",
+              Plantphy4="c4PlDecomp"))
+temp <- rbind(temp, data.frame(giniDec=phylatenttemp, model="PhyLatent", run=i, trait=rownames(phylatenttemp)))
+rm(phylatenttemp)
+ #Trio
+triotemp <- group.importance(rf.obj=output[[i]]$Trio, groups=list(
+                growthform=c("tree","liana", "palm", "scrub"), 
+               fruitcolor=c("yellow", "red", "black", "brown", "green"),
+               LipidScore=c("Lipid_Score"),
+               fruit_diameter=c("fruit_diameter"),
+               fruit_length=c("fruit_length"),
+              Frug_Body_Mass="Frug_Body_Mass",
+              Frug_Mean_Gape_Size="Frug_Mean_Gape_Size",
+              FrugScore="Frugivory_score",
+              p_latent1="Psvd1.subset",
+              p_latent2="Psvd2.subset",
+              p_latent3="Psvd3.subset",
+              f_latent1="Fsvd1.subset",
+              f_latent2="Fsvd2.subset",
+              f_latent3="Fsvd3.subset",
+              FrugPhy1="fc1",
+              FrugPhy2="fc2",
+              FrugPhy3="fc3",
+              Plantphy1="c1PlDecomp",
+              Plantphy2="c2PlDecomp",
+              Plantphy3="c3PlDecomp",
+              Plantphy4="c4PlDecomp"))
+temp <- rbind(temp, data.frame(giniDec=triotemp, model="Trio", run=i, trait=rownames(triotemp)))
+rm(triotemp)
+print(paste(i, " complete out of 100", sep=""))
+}
+
+varimport <- temp
+
+#varimporSummary <- varimport %>% dplyr::group_by(., model, trait) %>%VarImportance_Err dplyr::summarise(avg=(mean(MeanDecreaseGini)/max(MeanDecreaseGini)), sd=sd((MeanDecreaseGini)/MeanDecreaseGini))
+
+varimporSummary_CV_noPoly <- varimport %>% dplyr::group_by(., model, trait) %>% dplyr::summarise(avg=(mean(MeanDecreaseGini)), sd=sd((MeanDecreaseGini)))
+
+varimporSummary_CV_noPoly$trait %<>% as.factor()
+
+save(varimporSummary_CV_noPoly, file="../Data.nosync/VarImportSummary_withTT_NoPolytomy_CV.Rda")
+```
+
+
+```{r, echo=F, eval=F}
+load(file="../Data.nosync/VarImportSummary_withTT_NoPolytomy_CV.Rda")
+
+levels(varimporSummary_CV_noPoly$trait)[match("p_latent1",levels(varimporSummary_CV_noPoly$trait))] <- "Plant SVD: Axis 1"
+levels(varimporSummary_CV_noPoly$trait)[match("p_latent2",levels(varimporSummary_CV_noPoly$trait))] <- "Plant SVD: Axis 2"
+levels(varimporSummary_CV_noPoly$trait)[match("p_latent3",levels(varimporSummary_CV_noPoly$trait))] <- "Plant SVD: Axis 3"
+levels(varimporSummary_CV_noPoly$trait)[match("f_latent1",levels(varimporSummary_CV_noPoly$trait))] <- "Frugivore SVD: Axis 1"
+levels(varimporSummary_CV_noPoly$trait)[match("f_latent2",levels(varimporSummary_CV_noPoly$trait))] <- "Frugivore SVD: Axis 2"
+levels(varimporSummary_CV_noPoly$trait)[match("f_latent3",levels(varimporSummary_CV_noPoly$trait))] <- "Frugivore SVD: Axis 3"
+
+levels(varimporSummary_CV_noPoly$trait)[match("Plantphy1",levels(varimporSummary_CV_noPoly$trait))] <- "Plant Phylogeny: Axis 1"
+levels(varimporSummary_CV_noPoly$trait)[match("Plantphy2",levels(varimporSummary_CV_noPoly$trait))] <- "Plant Phylogeny: Axis 2"
+levels(varimporSummary_CV_noPoly$trait)[match("Plantphy3",levels(varimporSummary_CV_noPoly$trait))] <- "Plant Phylogeny: Axis 3"
+levels(varimporSummary_CV_noPoly$trait)[match("Plantphy4",levels(varimporSummary_CV_noPoly$trait))] <- "Plant Phylogeny: Axis 4"
+levels(varimporSummary_CV_noPoly$trait)[match("FrugPhy1",levels(varimporSummary_CV_noPoly$trait))] <- "Frugivore Phylogeny: Axis 1"
+levels(varimporSummary_CV_noPoly$trait)[match("FrugPhy2",levels(varimporSummary_CV_noPoly$trait))] <- "Frugivore Phylogeny: Axis 2"
+levels(varimporSummary_CV_noPoly$trait)[match("FrugPhy3",levels(varimporSummary_CV_noPoly$trait))] <- "Frugivore Phylogeny: Axis 3"
+
+levels(varimporSummary_CV_noPoly$trait)[match("Frug_Mean_Gape_Size",levels(varimporSummary_CV_noPoly$trait))] <- "Frugivore Gape Size"
+levels(varimporSummary_CV_noPoly$trait)[match("Frug_Body_Mass",levels(varimporSummary_CV_noPoly$trait))] <- "Frugivore Mass"
+levels(varimporSummary_CV_noPoly$trait)[match("fruit_diameter",levels(varimporSummary_CV_noPoly$trait))] <- "Fruit Diameter"
+levels(varimporSummary_CV_noPoly$trait)[match("fruit_length",levels(varimporSummary_CV_noPoly$trait))] <- "Fruit Length"
+levels(varimporSummary_CV_noPoly$trait)[match("fruitcolor",levels(varimporSummary_CV_noPoly$trait))] <- "Fruit Color"
+levels(varimporSummary_CV_noPoly$trait)[match("growthform",levels(varimporSummary_CV_noPoly$trait))] <- "Plant Growth Form"
+
+
+levels(varimporSummary_CV_noPoly$trait)[match("LipidScore",levels(varimporSummary_CV_noPoly$trait))] <- "Fruit Lipid Content (Categorical)"
+levels(varimporSummary_CV_noPoly$trait)[match("FrugScore",levels(varimporSummary_CV_noPoly$trait))] <- "Degree of Frugivory"
+
+
+Trio_Colors <- c("#332288ff", "#44aa99ff", "#11E0E4") #Phylo, Trait, Latent
+
+varimporSummary_CV_noPoly$model <- as.factor(varimporSummary_CV_noPoly$model)
+
+trio <- varimporSummary_CV_noPoly %>% dplyr::filter(., model=="Trio")
+varimporSummary_CV_noPoly$trait2 <- factor(varimporSummary_CV_noPoly$trait, levels=trio[order(trio$avg),]$trait)
+
+#colKey <- vector(mode="character", length=nrow(varimporSummary))
+colKey <- levels(varimporSummary_CV_noPoly$trait2)
+colKey[grepl("Phylogeny", colKey)==TRUE] <- Trio_Colors[1]
+colKey[grepl("SVD", colKey)==TRUE] <- Trio_Colors[3]
+colKey[grepl("#", colKey)==FALSE] <- Trio_Colors[2]
+
+#grDevices::pdf("VarImportance_ErrBars_Short_col2_withCV_noPoly.pdf", width=7, height=3.5)
+ggplot(data=varimporSummary_CV_noPoly, aes(y=trait2, x=avg, fill=model))+geom_col(position = position_dodge(), width = 0.9)+theme_classic()+
+  scale_fill_manual(values = alpha(c("Phy" = "#332288ff",
+                                "Traits" = "#44aa99ff",
+                                "Latent" = "#88cceeff",
+                                "PhyTraits" = "#117733ff",
+                                "TraitsLatent" = "#aa4499ff",
+                                "PhyLatent" = "#cc6677ff",
+                                "Trio" = "#ddcc77ff"
+                                ), 1.0))+
+  geom_errorbar(aes(xmin=avg-sd, xmax=avg+sd), width=.1,
+                 position=position_dodge(.9))+
+    theme(axis.text.y = element_text(colour = colKey, size = 8), legend.position = "none")+xlab("Gini Importance Score")+ylab("Variable")+scale_x_continuous(expand=c(0, 0))
+#dev.off()
+```
+
+
+
+
+![]("VarImportance_ErrBars_Short_col2_withCV_noPoly.pdf"){width=100%}
 
 **Figure S4:** Variable importance across all models as measure by Gini importance score *when species without full phylogenetic information are excluded*; color scheme is consistent with figure S3. As in the maintext,latent traits were consistently the most important variables for prediction. These were followed by continuous frugivore traits (body mass, gape size), and frugivore phylogenetic axes. Plant phylogenies and continuous trait information were generally less important for prediction than frugivore traits. Categorical plant traits (Lipid content, fruit color, growth form) were the least important variables for prediction.
 
+\pagebreak
+
+
 ![]("fig3_nopoly.pdf")
 
-**Figure S4:** Pairwise Spearman's rank correlations of link suitabilities across models for all potential interaction (A), as well as only unobserved interactions (B), *after species without full phylogenetic information are excluded*. The latter set of links represents both true forbidden links, as well as other potential interactions not observed in our data-set.
+**Figure S5:** Pairwise Spearman's rank correlations of link suitabilities across models for all potential interaction (A), as well as only unobserved interactions (B), *after species without full phylogenetic information are excluded*. The latter set of links represents both true forbidden links, as well as other potential interactions not observed in our data-set.
 
-
+\pagebreak
 
 ### Sensitivity to Class Imbalances
 In order to deal with the high degree of sparceness in our network, we trim the training set to enforce class balancing. In the maintext, we present the results of a 3:1 ratio unobserved:observed links. Here, show the methods is relatively insensitive to this exact proportion by repeating our analysis with alternative training ratios of 1:1 and 1:10.
 
 ![](suitability_comp_unscaled.pdf)
 
-**Figure S5:** Scatterplot of relative suitability values of the same models trained under either a 1:3 ratio of present to absent interactions (y-axis) or a 1:1 ratio (x-axis); red dashed lines represent a 1:1 line. While the absolute value of suitability values tend to be reduced when the prevalence of true positives is reduced (most points fall below the 1:1 line), the relative rank of suitability values tends is very closely aligned (Spearman's $\rho = 0.964$ across all predictions).
+**Figure S6:** Scatterplot of relative suitability values of the same models trained under either a 1:3 ratio of present to absent interactions (y-axis) or a 1:1 ratio (x-axis); red dashed lines represent a 1:1 line. While the absolute value of suitability values tend to be reduced when the prevalence of true positives is reduced (most points fall below the 1:1 line), the relative rank of suitability values tends is very closely aligned (Spearman's $\rho = 0.964$ across all predictions).
 
 ![](AUC_Ratio.pdf)
 
-**Figure S6:** Box plots of AUC values for model predictions on a 20% test set after being conditioned on training data with either 1:1, 1:3, or 1:10 ratios of presence to absence values. We see that while there is some variation in model performance according to training prevalence, the relative performance of each model is still qualitatively the same across the range of prevalence values. 
+**Figure S7:** Box plots of AUC values for model predictions on a 20% test set after being conditioned on training data with either 1:1, 1:3, or 1:10 ratios of presence to absence values. We see that while there is some variation in model performance according to training prevalence, the relative performance of each model is still qualitatively the same across the range of prevalence values. 
 
 
 ![](Importance_by_Ratio.pdf)
 
-**Figure S7:** Variable importance between the same models trained on either a 1:1 ratio of present to absent interactions (y-axis) or a 1:3 ratio (x-axis). Dotted black lines represent a 1:1 line; points that fall on the line indicate that relative importance of that variable was unaffected by training prevalence. We see that the marjority of features fall very close to the 1:1 line, including the most important variables (top right of each inset plot).This indicates are models are realtively insensitive to training prevalence. 
+**Figure S8:** Variable importance between the same models trained on either a 1:1 ratio of present to absent interactions (y-axis) or a 1:3 ratio (x-axis). Dotted black lines represent a 1:1 line; points that fall on the line indicate that relative importance of that variable was unaffected by training prevalence. We see that the marjority of features fall very close to the 1:1 line, including the most important variables (top right of each inset plot).This indicates are models are realtively insensitive to training prevalence. 
 
 ```{r, eval=FALSE, echo=FALSE}
 split_output_1.1Ratio <- list()
@@ -552,7 +1050,7 @@ rm(triotemp)
 
 varimport_1.1Ratio <- temp
 
-#varimporSummary <- varimport %>% dplyr::group_by(., model, trait) %>%VarImportance_Err dplyr::summarise(avg=(mean(MeanDecreaseGini)/max(MeanDecreaseGini)), sd=sd((MeanDecreaseGini)/MeanDecreaseGini))
+#varimporSummary_CV <- varimport %>% dplyr::group_by(., model, trait) %>%VarImportance_Err dplyr::summarise(avg=(mean(MeanDecreaseGini)/max(MeanDecreaseGini)), sd=sd((MeanDecreaseGini)/MeanDecreaseGini))
 
 varimport_1.1RatioSummary <- varimport_10.1Ratio %>% dplyr::group_by(., model, trait) %>% dplyr::summarise(avg=(mean(MeanDecreaseGini)), sd=sd((MeanDecreaseGini)))
 
@@ -713,13 +1211,15 @@ cor.test(x=widesuit$S_mean_1, y=widesuit$S_mean_3, method="spearman")
 Svals <- dplyr::group_by(suitout, Plant_Species, Frugivore_Species, model) %>% dplyr::summarise(., avgsuit=1-mean(S, na.rm=T), n=n()) #Change to the right scale (0 for unlikely link). 
 ```
 
+\pagebreak
+
 ## Sensitivity of Latent Traits to Incomplete Sampling
 
 Latent traits are derived from the observed network, which is an incomplete sample of some underlying "true" network that we're trying to predict. We might expect the ability of latent features to effectively predict links to be different across networks with different sample completeness. Here, we, attempt to characterize that sensitivity through a null model approach. 
 
 The function below takes an arbitrary number of plants, frugivores, and "true" links between them and simulates a network based on those characteristics. Each frugivore and plant species is assigned an abundance value randomly drawn from a lognormal distribution. Links are randomly assigned across all potential interactions according to the abundance of both potential partners. Links between abundant species are more likely than links between rare species. While a simplistic, neutral process, this graph generation feature recapitulates long-tailed degree distributions and asymmetric specialization patterns frequently observed in empirical networks. 
 
-Given this "true" observed network, we perform single-value decomposition to create latent features, extracting the first three axes of variation for all nodes as in the main text. From these features we create a euclidean distance matrix that represents the pairwise distances of each intraguild node combination in the three-dimensional space defined by these three latent trait axes. The result is a `f\timesf` and a `p\timesp` distance matrix, where `f` and `p` are the number of frugivores and plants, respectively. 
+Given this "true" observed network, we perform single-value decomposition to create latent features, extracting the first three axes of variation for all nodes as in the main text. From these features we create a euclidean distance matrix that represents the pairwise distances of each intraguild node combination in the three-dimensional space defined by these three latent trait axes. The result is $f \times f$ and $p \times p$  distance matrix, where `f` and `p` are the number of frugivores and plants, respectively. 
 
 We then degrade this network, removing 50 links from the full set, again sampling non-randomly so that less abundant combinations of species are more likely to go unsampled. This serves to approximate an incomplete sampling process in an empirical system, where links between abundant partners are likely to be observed, but links between rare partners are more likely to be missed. We then repeat the process of single value decomposition and creation of an intriguild pairwise distance matrix. We then use spearman's rank correlations to compare the "true" distance matrix with that produced from the degraded network. If latent features are able to separate the ranks of most nodes even despite degradation, spearman's rank correlation should be high. However, if degrading the network severly alters node clustering, spearman's correlation should be low between the true and observed distance matrices. By repeating this process across a range of degradation values (each time comparing back to the "true" network), we can start to characterize the sensitivity of latent features to incomplete sampling. 
 
@@ -728,7 +1228,8 @@ We then degrade this network, removing 50 links from the full set, again samplin
 Below, we paramaterize the "true" model with 787 plant species, 242 frugivores, and 3643 "true" links, the same size as our empirically observed network. We repeat the process of degrading the network 50 times, and present average decreases in spearman's rank correlation. 
 
 ```{r, eval=FALSE}
-#n_plants <- 787; n_frugivores=242; n_links = 3643; n_observed = 300; backgroundratio=3 #for debugging
+#n_plants <- 787; n_frugivores=242; n_links = 3643; 
+#n_observed = 300; backgroundratio=3 #for debugging
 
 distcordecay <- function(n_plants = 100, n_frugivores = 50,
                                         n_links = 500, aundweightsamp=T) {
@@ -736,13 +1237,18 @@ distcordecay <- function(n_plants = 100, n_frugivores = 50,
   interactions <- expand.grid(FrugivoreID = 1:n_frugivores,
                               PlantID = 1:n_plants) %>%
     left_join(data.frame(FrugivoreID = 1:n_frugivores,
-                         FrugAbund = rlnorm(n_frugivores)), by = "FrugivoreID") %>%
+                         
+                         FrugAbund = rlnorm(n_frugivores)), 
+              by = "FrugivoreID") %>%
     left_join(data.frame(PlantID = 1:n_plants,
                          PlantAbund = rlnorm(n_plants)), by = "PlantID") %>%
     mutate(AbundProd = PlantAbund * FrugAbund) #Make a column of abundance products
   # Assign "real" interactions using abundance-weighted probabilities
   interactions$real <- 0
-  interactions$real[sample(1:nrow(interactions), size = n_links, replace = FALSE, prob = interactions$AbundProd)] <- 1
+  interactions$real[sample(1:nrow(interactions), 
+                           size = n_links, 
+                           replace = FALSE, 
+                           prob = interactions$AbundProd)] <- 1
   
   ############################################################
   
@@ -773,7 +1279,9 @@ distcordecay <- function(n_plants = 100, n_frugivores = 50,
     for(loss in seq(50,n_links, by=50)){
       temp <- interactions
       temp$obs <- 0
-      temp$obs[sample(which(interactions$real == 1), size = n_links-loss, replace = FALSE, prob=interactions$AbundProd[which(interactions$real == 1)])] <- 1 
+      temp$obs[sample(which(interactions$real == 1), size = n_links-loss, 
+                      replace = FALSE, 
+                      prob=interactions$AbundProd[which(interactions$real == 1)])] <- 1 
 #Make adj matrix of observed subsample
       mat_assym <- xtabs(obs ~ FrugivoreID + PlantID, data = temp)
       decomp <- svd(mat_assym) #perform decomposition
@@ -784,8 +1292,8 @@ distcordecay <- function(n_plants = 100, n_frugivores = 50,
                           Psvd1 = v[, 1], Psvd2 = v[, 2], Psvd3 = v[, 3])
       frugSVD <- data.frame(FrugivoreID = rownames(mat_assym),
                         Fsvd1 = u[, 1], Fsvd2 = u[, 2], Fsvd3 = u[, 3])
-      
-      pdistemp <- dist(plantsSVD[,2:4], diag=T, upper=T, method="euclidean") #Create distance matrices
+      #Create distance matrices
+      pdistemp <- dist(plantsSVD[,2:4], diag=T, upper=T, method="euclidean") 
       fdistemp <- dist(frugSVD[,2:4], diag=T, upper=T, method="euclidean")
       #correlate our real distance matrices with our simulated subsets
       pcor <- cor(pdistrue,pdistemp, method="spearman") 
@@ -814,7 +1322,7 @@ for(i in 1:50){
 ```
 
 
-```{r, echo=FALSE}
+```{r, echo=FALSE, eval=FALSE}
 load(file="decaytestFull.RDA")
 decaysum <- dplyr::group_by(decayfull, loss) %>% dplyr::summarise(., mnplantcor=mean(plantcor),
                                                                   sdplantcor=sd(plantcor),
@@ -827,7 +1335,7 @@ decaysum <- dplyr::group_by(decayfull, loss) %>% dplyr::summarise(., mnplantcor=
 
 ```
 
-```{r, echo=FALSE}
+```{r, eval=FALSE, echo=FALSE}
 # Make long format for easier plotting
 decaysum_long <- tidyr::pivot_longer(
   decaysum,
@@ -842,7 +1350,7 @@ decaysum_long$sd <- ifelse(decaysum_long$type == "mnplantcor",
                            decaysum$sfrugcor)
 
 # Plot
-pdf(file="decaysumplot.pdf", width=8, height=8)
+#pdf(file="decaysumplot.pdf", width=8, height=8)
 ggplot(decaysum_long, aes(x = loss/max(loss), y = mean_cor, color = type)) +
   geom_point() +
   geom_line() +
@@ -852,12 +1360,12 @@ ggplot(decaysum_long, aes(x = loss/max(loss), y = mean_cor, color = type)) +
                      name = "Node Type") +
   labs(x = "Proportion of Links Removed", y = "Spearman's Correlation of Pairwise Distance values") +
   theme_light()
-dev.off()
+#dev.off()
 ```
 
 ![]("decaysumplot.pdf")
 
-**Figure S8:** Plot of intraguild latent pairwise distance matrices derived from compared to the true network (spearman's rank correlation); lines represent mean values across 50 iterations, while error bars represent standard deviation. Correlation decreases as links are removed for both frugivore (blue) and plant (green) nodes, but generally decreases slowly until a high proportion of links are removed. Distance matrices exhibit $\rho>0.75$ for plant and frugivore species even after removing 64.5% and 76.9% of links, respectively. 
+**Figure S9:** Plot of intraguild latent pairwise distance matrices derived from compared to the true network (spearman's rank correlation); lines represent mean values across 50 iterations, while error bars represent standard deviation. Correlation decreases as links are removed for both frugivore (blue) and plant (green) nodes, but generally decreases slowly until a high proportion of links are removed. Distance matrices exhibit $\rho>0.75$ for plant and frugivore species even after removing 64.5% and 76.9% of links, respectively. 
 
 
 
@@ -926,7 +1434,10 @@ run_latent_trait_skewsamp_simulation <- function(n_plants = 100, n_frugivores = 
     mutate(AbundProd = PlantAbund * FrugAbund) #Make a column of abundance products
   # Assign "real" interactions using abundance-weighted probabilities
   interactions$real <- 0
-  interactions$real[sample(1:nrow(interactions), size = n_links, replace = FALSE, prob = interactions$AbundProd)] <- 1
+  interactions$real[sample(1:nrow(interactions), 
+                           size = n_links, 
+                           replace = FALSE, 
+                           prob = interactions$AbundProd)] <- 1
  
   interactions$obs <- NA
   
@@ -934,7 +1445,8 @@ run_latent_trait_skewsamp_simulation <- function(n_plants = 100, n_frugivores = 
   Y
   
   if(aundweightsamp==T){ # Degrade the network by hiding some links AGAIN ABUNDANCE SAMPLING
-  interactions$obs[sample(which(interactions$real == 1), size = n_observed, replace = FALSE, prob=interactions$AbundProd[which(interactions$real == 1)])] <- 1 #Correctly get n_observed based on abundance
+  interactions$obs[sample(which(interactions$real == 1), size = n_observed, replace = FALSE, 
+                          prob=interactions$AbundProd[which(interactions$real == 1)])] <- 1 #Correctly get n_observed based on abundance
   }
   if(aundweightsamp==F){ # Degrade the network by hiding some links RANDOM SAMPLING
   interactions$obs[sample(which(interactions$real == 1), size = n_observed, replace = FALSE)] <- 1 
@@ -1052,7 +1564,514 @@ ggplot(data = ., aes(x = degrade, y = mnAUC, colour = as.factor(gsize))) +
 
 ![]("nullsimulationResult.pdf")
 
-**Figure S9:** Plot of mean decrease in AUC performance as a function of the proportion of links removed from the observed set. Plot facets represent alternative connectance values of the true graph; color represent alternative graph sizes. Aside from the extreme sparse case (connectance = 1%), latent features tended to perform best on the smallest graphs. Performance overall was highest on moderately sparse graphs (5% connectance); across all connectance values and graph sizes, model performance decreases with greater sample degredation. 
+**Figure S10:** Plot of mean decrease in AUC performance as a function of the proportion of links removed from the observed set. Plot facets represent alternative connectance values of the true graph; color represent alternative graph sizes. Aside from the extreme sparse case (connectance = 1%), latent features tended to perform best on the smallest graphs. Performance overall was highest on moderately sparse graphs (5% connectance); across all connectance values and graph sizes, model performance decreases with greater sample degredation. 
+
+
+In the main text version of this manuscript, while validating model performance (presented in Figure 1) we use a cross-validation approach suggested by Dr. Pedro Perez-Neto. In this approach, latent features are created for each test set independently, minimizing the chance of information leakage between test and train sets and thus facilitating comparisons of the predictive capacity of latent and non-latent features. When trying to impute missing links from a network in practice however, using the entirety of the network to create latent features is likely to improve performance. Below, we compare latent features created from these training subsets and those created from the full network. 
+
+
+```{r, echo=F}
+woodedWalk_CV <- function(dat, FrugTraits, PlantTraits, class_balancing=FALSE, balance_ratio=3, returnTestTrain=FALSE, output_type="performance"){
+  #Set up our data into a fully expanded edgelist
+  require(tidyr)
+  dat$real <- 1 #make a new column denoting all of these edges are real; important when we expand out to all pairwise connections later
+  dat <- dplyr::filter_at(dat, vars(c(FrugTraits, PlantTraits)), all_vars(!is.na(.))) #make sure we have data for all our predictors
+  dat <- dplyr::select_at(dat, vars(c(Frugivore_Species, Plant_Species, real, FrugTraits, PlantTraits))) #Select our relevant predictors
+  dat %<>% unique(.) #Make sure we only have unique entries
+  full_L <- tidyr::expand(dat, Frugivore_Species, Plant_Species) #Expand to include all possible pairwise plant-frugivore interactions.
+  full_real <- dplyr::select(dat, Frugivore_Species, Plant_Species, real) %>% left_join(full_L, ., by = c("Frugivore_Species", "Plant_Species")) #notating which of our edges in this expanded data are real 
+  full_real$real[is.na(full_real$real)==TRUE] <- 0
+
+  full_real_frugs <- dat[,c("Frugivore_Species", FrugTraits)] %>% unique() %>% left_join(full_real, ., by="Frugivore_Species") #Add in our frugivore traits
+
+  full_real_both <- dat[,c("Plant_Species", PlantTraits)] %>% unique() %>% left_join(full_real_frugs, ., by="Plant_Species") #add in our plant traits
+  
+  full_real_both$real <- as.factor(full_real_both$real)
+  
+  if(class_balancing==TRUE){
+    # Subsample our edgelist
+    ones <- full_real_both %>% dplyr::filter(., real==1)
+    #one_IDs <- sample(round(nrow(ones)*0.8), replace=F)
+    #testOnes <- ones[-one_IDs,]
+    #trainOnes <- ones[one_IDs,]
+    
+    zeroes <- full_real_both %>% dplyr::filter(., real==0)
+    zero_IDs <- sample(x=1:nrow(zeroes), size=nrow(ones)*balance_ratio, replace=F) #Ratio of train to test 1:3
+    keptZeroes <- zeroes[zero_IDs,]
+    
+    #nrow(rbind(trainZeroes, testZeroes, trainOnes, testOnes)) == nrow(full_real_both) #Making sure we're not losing anything
+    balanced <- rbind(ones, keptZeroes)
+    
+    balanced_IDs <- sample(x=1:nrow(balanced),size=round(nrow(balanced)*0.8), replace=F) #subsample out 80% of our edges. 
+    test <- balanced[-c(balanced_IDs),] #assign 0% train set
+    train <- balanced[balanced_IDs,] #assign 80% train set
+  }
+    
+  if(class_balancing==FALSE){
+       # Just Subsample our edgelist as is-don't do any balancing
+    sample_IDs <- sample(x=1:nrow(full_real_both), size=round(nrow(full_real_both)*0.8), replace=F) #subsample out 80% of our edges. 
+    test <- full_real_both[-sample_IDs,] #assign 80% train set
+    train <- full_real_both[sample_IDs,]
+  }
+
+  ################# Incorporated based on advice from Dr. Pedro Peres-Neto.
+  if(("Fsvd1" %in% FrugTraits)){ #Check if you're using svd (no use calculating new features if not)
+    train_mat <- as.data.frame.matrix(table(full_real_both$Frugivore_Species, full_real_both$Plant_Species)) #create empty training matrix
+    train_mat[train_mat==1] <- 0 #start from all 0's
+
+
+  for (i in 1:nrow(train)) { 
+    train_mat[train$Frugivore_Species[i], train$Plant_Species[i]] <- as.numeric(train$real[i])-1 #Assign only 1's to interactions within the training set
+  }
+  
+  decomp <- svd(train_mat)#run svd decomposition ON TRAINING DATA ONLY
+  u <- decomp$u #extract first 3 axis
+  v <- data.frame(decomp$v) 
+  
+  plantsSVD <-data.frame(colnames(train_mat), v[,1], v[,2], v[,3])
+  colnames(plantsSVD) <- c("Plant_Species", "Psvd1.subset", "Psvd2.subset", "Psvd3.subset") #new names based on the subset values
+  frugSVD <- data.frame(colnames(t(train_mat)), u[,1], u[,2], u[,3])
+  colnames(frugSVD) <- c("Frugivore_Species", "Fsvd1.subset", "Fsvd2.subset", "Fsvd3.subset")
+  
+  train <- left_join(train, plantsSVD, by="Plant_Species") #rejoin our new features
+  test <- left_join(test, plantsSVD, by="Plant_Species")
+  train <- left_join(train, frugSVD, by="Frugivore_Species")
+  test <- left_join(test, frugSVD, by="Frugivore_Species")
+  test_full <- test
+  train_full <- train
+  
+  train <- dplyr::select(train, -Psvd1, -Psvd2, -Psvd3, -Fsvd1, -Fsvd2, -Fsvd3) #remove the original svd features
+  test <- dplyr::select(test, -Psvd1, -Psvd2, -Psvd3, -Fsvd1, -Fsvd2, -Fsvd3) #remove the original svd features
+  }
+
+  ################# END OF NEW SECTION
+  
+  rf<-randomForest::randomForest(real ~. -Frugivore_Species - Plant_Species, data=train, ntree=100)
+  trainROC <- roc(train$real,rf$votes[,2])
+  predictions <- stats::predict(rf, newdata=test, type="prob")
+  test$S <- predictions[,2]
+  
+  if(returnTestTrain==TRUE){
+    model=list(rfModel=rf, test=test_full, train=train_full)
+  }
+  if(returnTestTrain==FALSE){
+    model<- rf
+  }
+  
+  if(output_type=="performance"){
+    output <- getAccurate_in(test)
+  return(output)
+  }
+  if(output_type=="rfobject"){
+  return(model)
+  }
+  if(output_type=="testobs-only"){
+  model=list(test=test_full, train=train_full)
+  return(model)
+  }
+  if((output_type %in% c("rfobject", "performance"))==FALSE){
+    stop("Invalid output_type: choices are performance, rfobject, testobs-only")
+  }
+}
+```
+
+
+```{r, eval=F, echo=F}
+set.seed(1)
+testtemp <- NULL
+traintemp <- NULL
+for(i in 1:100){
+  rebalanced_FeatureComp <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent), PlantTraits = c(p_latent), class_balancing = TRUE, output_type = "testobs-only")
+
+  testtemp <- rbind(testtemp, rebalanced_FeatureComp[['test']])
+}
+```
+
+```{r, eval=F, echo=F}
+library(dplyr)
+library(tidyr)
+
+df_long <- testtemp %>%
+  pivot_longer(
+    cols = c(Fsvd1:Fsvd3.subset), 
+    names_to = "variable",
+    values_to = "value"
+  )
+
+df_subset <- dplyr::filter(df_long, grepl("subset", variable)==T)
+df_subset$variable <- substr(df_subset$variable, 1,5)
+df_subset <- dplyr::rename(df_subset, "subset_value"="value")
+df_long <- dplyr::filter(df_long, grepl("subset", variable)==F)
+
+long <- left_join(df_long, df_subset, by=c("Frugivore_Species", "Plant_Species", "real", "variable")) %>% unique()
+save(long, file="CVcomparisonSupplement.RDA")
+```
+
+```{r, echo=FALSE, quiet=TRUE, eval=FALSE}
+load(file="CVcomparisonSupplement.RDA")
+smallplot <- function(df, var, titletext){
+  temp <- dplyr::filter(df, variable==var)
+  txt <- cor.test(temp$value, temp$subset_value)
+  
+  ggplot(temp, aes(x=value, y=subset_value))+
+  geom_point()+
+  theme_classic()+
+  stat_smooth(method="lm")+ 
+  geom_abline(intercept = 0, slope = 1, col="red", lty=2)+
+  xlab("Entire Network")+
+  ylab("Training Set")+
+  ggtitle(titletext)
+}
+
+absmallplot <- function(df, var, titletext){
+  temp <- dplyr::filter(df, variable==var)
+   txt <- cor.test(abs(temp$value), abs(temp$subset_value))
+  ggplot(temp, aes(x=abs(value), y=abs(subset_value)))+
+  geom_point()+
+  theme_classic()+
+  stat_smooth(method="lm")+ 
+  geom_abline(intercept = 0, slope = 1, col="red", lty=2)+
+  ggtitle(titletext)+
+  xlab("Entire Network")+
+  ylab("Training Set")
+}
+
+temp <- dplyr::filter(long, variable=="Fsvd1")
+cor.test(temp$value, temp$subset_value)
+f1  <- smallplot(long, var="Fsvd1", titletext="Frug SVD Axis 1 (cor=0.993)")
+temp <- dplyr::filter(long, variable=="Fsvd2")
+cor.test(temp$value, temp$subset_value)
+f2  <- smallplot(long, var="Fsvd2", titletext="Frug SVD Axis 2 (cor=0.980)")
+temp <- dplyr::filter(long, variable=="Fsvd3")
+cor.test(temp$value, temp$subset_value)
+f3  <- smallplot(long, var="Fsvd3", titletext="Frug SVD Axis 3 (cor=0.036)")
+cor.test(abs(temp$value), abs(temp$subset_value))
+f4 <- absmallplot(long, var="Fsvd3", titletext="Abs of Frug SVD Axis 3 (cor=0.82)")
+
+temp <- dplyr::filter(long, variable=="Psvd1")
+cor.test(temp$value, temp$subset_value)
+p1  <- smallplot(long, var="Psvd1", titletext="Plant SVD Axis 1 (cor=0.988)")
+temp <- dplyr::filter(long, variable=="Psvd2")
+cor.test(temp$value, temp$subset_value)
+p2  <- smallplot(long, var="Psvd2", titletext="Plant SVD Axis 2 (cor=0.957)")
+temp <- dplyr::filter(long, variable=="Psvd3")
+cor.test(temp$value, temp$subset_value)
+p3  <- smallplot(long, var="Psvd3", titletext="Plant SVD Axis 3 (cor=0.039)")
+cor.test(abs(temp$value), abs(temp$subset_value))
+p4 <- absmallplot(long, var="Psvd3", titletext="Abs of Plant SVD Axis 3 (cor=0.719)")
+```
+
+```{r, eval=FALSE, echo=FALSE}
+png(file="Frugivore_cvComparison_small.png", width=960, height=960)
+gridExtra::grid.arrange(f1, f2, f3, f4, nrow=2)
+dev.off()
+```
+
+![]("Frugivore_cvComparison_small.png")
+
+**Figure S11:** The first three SVD values for each frugivore species when calculated for from the entire network (x axis) and random 80% training sets (y-axis). Red dashed lines are 1:1; blue solid lines show a best fit linear model. Pearson's correlation coefficients are presented in plot titles. Axes 1 and 2 are strongly related, even when a 20% test set of interactions are witheld. While the exact relationship of axis 3 may be either positive or negative depending on the exact training values selected, the absolute values of the training subset are linearly related to the full networks. 
+
+```{r, eval=FALSE, echo=FALSE}
+png(file="Plant_cvComparison_Small.png", width=960, height=960)
+gridExtra::grid.arrange(p1, p2, p3, p4, nrow=2)
+dev.off()
+```
+![]("Plant_cvComparison_Small.png")
+
+**Figure S12:** The first three SVD values for each plant species when calculated for from the entire network (x axis) and random 80% training sets (y-axis). Red dashed lines are 1:1; blue solid lines show a best fit linear model. Pearson's correlation coefficients are presented in plot titles. Pearson's correlation coefficients are presented in plot titles. Similar to frugivores, axes 1 and 2 are strongly related, even when a 20% test set of interactions are witheld. Again, while the exact relationship of axis 3 may be either positive or negative depending on the exact training values selected, the absolute values of the training subset are linearly related to the full networks. 
+
+Below we repeat our main text analysis and illustrate predictive comparisons when latent features are created from the entire network, and then afterwards subsampled into test and training sets. In this way each individual model is still only trained on 80% of observed interactions and corresponding background points, but the features associated with each interactions are created based on the entire network.
+
+![]("NoCV_Fig1.png")
+
+**Figure S13:** Model performance metrics when latent features are created from the entire network prior to dividing data into test and train sets. While slightly increasing the performance of latent features (potentially through some amount of information leakage between test and train sets), qualitative patterns as presented in the main text are still the same. 
+\pagebreak
+```{r, echo=FALSE, eval=FALSE}
+load(file="../Data.nosync/interactions_cleaned.rda")
+
+p_phylo <- c("c1PlPolyDecomp", "c2PlPolyDecomp", "c3PlPolyDecomp", "c4PlPolyDecomp")
+p_traits <- c("fruit_diameter", "fruit_length", "tree","liana", "palm", "scrub", "yellow", "red", "black", "brown", "green", "Lipid_Score")
+p_latent <- c("Psvd1", "Psvd2", "Psvd3")
+
+f_phylo <- c("fc1", "fc2", "fc3")
+f_traits <- c("Frug_Body_Mass","Frug_Mean_Gape_Size", "Frugivory_score")
+f_latent <- c("Fsvd1", "Fsvd2", "Fsvd3")
+
+dat <- birds
+set.seed(1)
+rfobout <- list()
+for(i in 1:100){
+    nas <- dat[gsub(" ", "_", dat$Frugivore_Species) %in%  Bird_trees[[round(i)]]$tip.label==FALSE,] %>% dplyr::select(., Frugivore_Species)  %>% unique() #Extract Bird taxa that don't occur in our tree
+    genera <- sub("_[^ ]+$", "", Bird_trees[[round(i)]]$tip.label) %>% unique() #Genera list present in our bird tree
+    nas$genus <- sub(" [^ ]+$", "", nas$Frugivore_Species) #Extract only genera of the nas
+    nas <- nas[nas$genus %in% genera,] #Remove species without congeneric already in the tree
+    nas <- nas[grepl(" ", nas$Frugivore_Species)==TRUE,] #Remove interactions only assigned to the genus level-this leaves just 1 warbler species
+    ult_birdTree <- force.ultrametric(Bird_trees[[round(i)]]) #Our tree should already be ultrametric, but just in case
+    polytree <- ult_birdTree #new tree object
+    for(j in 1:nrow(nas)){ #add in our missing genera as polytomies
+      polytree <- phytools::add.species.to.genus(tree=polytree, species=nas$Frugivore_Species[j], where="root") #Create polytomy at the genera root. 
+    }
+    #length(polytree$tip.label) - length(ult_birdTree$tip.label) #Number of net gained tips
+  #Set up Phylogeny
+  frug_litter <- PVR::PVRdecomp(phy=polytree, type="newick", scale=TRUE)
+  frug_PhyEig <-data.frame(polytree$tip.label, frug_litter@Eigen$vectors[,1:3]) #take first three vectors and make them a dataframe
+  colnames(frug_PhyEig) <- c("Frugivore_Species", "fc1", "fc2", "fc3")
+  frug_PhyEig$Frugivore_Species <- gsub(pattern="_", replace=" ", x=frug_PhyEig$Frugivore_Species) 
+  birds_temp <- left_join(dat, frug_PhyEig, by="Frugivore_Species") #Make a new object that includes our phylo information
+  
+  rebalancedRF_Phy <- woodedWalk_CV(birds_temp, FrugTraits = c(f_phylo), PlantTraits = c(p_phylo), class_balancing = TRUE, balance_ratio = 1, output_type = "rfobject")
+  rebalancedRF_Traits <- woodedWalk_CV(birds_temp, FrugTraits = c(f_traits), PlantTraits = c(p_traits), class_balancing = TRUE, balance_ratio = 1 , output_type = "rfobject")
+  rebalancedRF_Latent <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent), PlantTraits = c(p_latent), class_balancing = TRUE, balance_ratio = 1, output_type = "rfobject")
+  rebalancedRF_PhyTraits <- woodedWalk_CV(birds_temp, FrugTraits = c(f_phylo, f_traits), PlantTraits = c(p_phylo, p_traits), class_balancing = TRUE, balance_ratio = 1, output_type = "rfobject")
+  rebalancedRF_TraitsLatent <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent, f_traits), PlantTraits = c(p_latent, p_traits), class_balancing = TRUE, balance_ratio = 1, output_type = "rfobject")
+  rebalancedRF_PhyLatent <- woodedWalk_CV(birds_temp, FrugTraits = c(f_latent, f_phylo), PlantTraits = c(p_latent, p_phylo), class_balancing = TRUE, balance_ratio = 1, output_type = "rfobject")
+  rebalancedRF_Trio <- woodedWalk_CV(birds_temp, FrugTraits = c(f_phylo, f_latent, f_traits), PlantTraits = c(p_phylo, p_latent, p_traits), class_balancing = TRUE, balance_ratio = 1, output_type = "rfobject")
+  
+  temp <- list(Phy=rebalancedRF_Phy, 
+               Traits=rebalancedRF_Traits,
+               Latent=rebalancedRF_Latent,
+               PhyTraits=rebalancedRF_PhyTraits,
+               TraitsLatent=rebalancedRF_TraitsLatent,
+               PhyLatent=rebalancedRF_PhyLatent,
+               Trio=rebalancedRF_Trio,
+               run=i
+               )
+  rfobout[[i]] <- temp
+  print(paste(i, " complete out of 100", sep=""))
+}
+
+save(rfobout, file="../Data.nosync/Results/rfob_CV_version.rda")
+```
+
+
+```{r, echo=FALSE, eval=FALSE}
+#Extract variables from cross-validated version
+output <- rfobout
+temp <- NULL
+for(i in 1:100){
+  # Phy
+temp <- rbind(temp, data.frame(giniDec=rfobout[[i]]$Phy$importance, model="Phy", run=i, trait=c("FrugPhy1", "FrugPhy2", "FrugPhy3", "Plantphy1", "Plantphy2", "Plantphy3","Plantphy4")))
+
+
+ # Traits
+traitstemp <- group.importance(rf.obj=rfobout[[i]]$Traits, groups=list(
+                growthform=c("tree","liana", "palm", "scrub"), 
+               fruitcolor=c("yellow", "red", "black", "brown", "green"),
+               LipidScore=c("Lipid_Score"),
+               fruit_diameter=c("fruit_diameter"),
+               fruit_length=c("fruit_length"),
+              Frug_Body_Mass="Frug_Body_Mass",
+              Frug_Mean_Gape_Size="Frug_Mean_Gape_Size",
+              FrugScore="Frugivory_score")
+               )
+temp <- rbind(temp, data.frame(giniDec=traitstemp, model="Traits", run=i, trait=rownames(traitstemp)))
+rm(traitstemp)
+ #Latent
+
+latenttemp <- group.importance(rf.obj=output[[i]]$TraitsLatent, groups=list(
+              p_latent1="Psvd1.subset",
+              p_latent2="Psvd2.subset",
+              p_latent3="Psvd3.subset",
+              f_latent1="Fsvd1.subset",
+              f_latent2="Fsvd2.subset",
+              f_latent3="Fsvd3.subset"))
+
+temp <- rbind(temp, data.frame(giniDec=latenttemp, model="Latent", run=i, trait=rownames(latenttemp)))
+
+rm(latenttemp)
+ #PhyTraits
+phytraitstemp <- group.importance(rf.obj=output[[i]]$PhyTraits, groups=list(
+                growthform=c("tree","liana", "palm", "scrub"), 
+               fruitcolor=c("yellow", "red", "black", "brown", "green"),
+               LipidScore=c("Lipid_Score"),
+               fruit_diameter=c("fruit_diameter"),
+               fruit_length=c("fruit_length"),
+              Frug_Body_Mass="Frug_Body_Mass",
+              Frug_Mean_Gape_Size="Frug_Mean_Gape_Size",
+              FrugScore="Frugivory_score",
+              FrugPhy1="fc1",
+              FrugPhy2="fc2",
+              FrugPhy3="fc3",
+              Plantphy1="c1PlPolyDecomp",
+              Plantphy2="c2PlPolyDecomp",
+              Plantphy3="c3PlPolyDecomp",
+              Plantphy4="c4PlPolyDecomp"))
+temp <- rbind(temp, data.frame(giniDec=phytraitstemp, model="PhyTraits", run=i, trait=rownames(phytraitstemp)))
+rm(phytraitstemp)
+ #TraitsLatent
+traitslatenttemp <- group.importance(rf.obj=output[[i]]$TraitsLatent, groups=list(
+                growthform=c("tree","liana", "palm", "scrub"), 
+               fruitcolor=c("yellow", "red", "black", "brown", "green"),
+               LipidScore=c("Lipid_Score"),
+               fruit_diameter=c("fruit_diameter"),
+               fruit_length=c("fruit_length"),
+              Frug_Body_Mass="Frug_Body_Mass",
+              Frug_Mean_Gape_Size="Frug_Mean_Gape_Size",
+              FrugScore="Frugivory_score",
+              p_latent1="Psvd1.subset",
+              p_latent2="Psvd2.subset",
+              p_latent3="Psvd3.subset",
+              f_latent1="Fsvd1.subset",
+              f_latent2="Fsvd2.subset",
+              f_latent3="Fsvd3.subset"))
+
+temp <- rbind(temp, data.frame(giniDec=traitslatenttemp, model="TraitsLatent", run=i, trait=rownames(traitslatenttemp)))
+rm(traitslatenttemp)
+ #PhyLatent
+phylatenttemp <- group.importance(rf.obj=output[[i]]$PhyLatent, groups=list(
+              p_latent1="Psvd1.subset",
+              p_latent2="Psvd2.subset",
+              p_latent3="Psvd3.subset",
+              f_latent1="Fsvd1.subset",
+              f_latent2="Fsvd2.subset",
+              f_latent3="Fsvd3.subset",
+              FrugPhy1="fc1",
+              FrugPhy2="fc2",
+              FrugPhy3="fc3",
+              Plantphy1="c1PlPolyDecomp",
+              Plantphy2="c2PlPolyDecomp",
+              Plantphy3="c3PlPolyDecomp",
+              Plantphy4="c4PlPolyDecomp"))
+temp <- rbind(temp, data.frame(giniDec=phylatenttemp, model="PhyLatent", run=i, trait=rownames(phylatenttemp)))
+rm(phylatenttemp)
+ #Trio
+triotemp <- group.importance(rf.obj=output[[i]]$Trio, groups=list(
+                growthform=c("tree","liana", "palm", "scrub"), 
+               fruitcolor=c("yellow", "red", "black", "brown", "green"),
+               LipidScore=c("Lipid_Score"),
+               fruit_diameter=c("fruit_diameter"),
+               fruit_length=c("fruit_length"),
+              Frug_Body_Mass="Frug_Body_Mass",
+              Frug_Mean_Gape_Size="Frug_Mean_Gape_Size",
+              FrugScore="Frugivory_score",
+              p_latent1="Psvd1.subset",
+              p_latent2="Psvd2.subset",
+              p_latent3="Psvd3.subset",
+              f_latent1="Fsvd1.subset",
+              f_latent2="Fsvd2.subset",
+              f_latent3="Fsvd3.subset",
+              FrugPhy1="fc1",
+              FrugPhy2="fc2",
+              FrugPhy3="fc3",
+              Plantphy1="c1PlPolyDecomp",
+              Plantphy2="c2PlPolyDecomp",
+              Plantphy3="c3PlPolyDecomp",
+              Plantphy4="c4PlPolyDecomp"))
+temp <- rbind(temp, data.frame(giniDec=triotemp, model="Trio", run=i, trait=rownames(triotemp)))
+rm(triotemp)
+print(paste(i, " complete out of 100", sep=""))
+}
+
+varimport <- temp
+
+#varimporSummary <- varimport %>% dplyr::group_by(., model, trait) %>%VarImportance_Err dplyr::summarise(avg=(mean(MeanDecreaseGini)/max(MeanDecreaseGini)), sd=sd((MeanDecreaseGini)/MeanDecreaseGini))
+
+varimporSummary_CV <- varimport %>% dplyr::group_by(., model, trait) %>% dplyr::summarise(avg=(mean(MeanDecreaseGini)), sd=sd((MeanDecreaseGini)))
+
+varimporSummary_CV$trait %<>% as.factor()
+
+save(varimporSummary_CV, file="../Data.nosync/VarImportSummary_withTT_CV.Rda")
+```
+
+
+```{r, echo=F, eval=F}
+load(file="../Data.nosync/VarImportSummary_withTT_CV.Rda")
+
+levels(varimporSummary_CV$trait)[match("p_latent1",levels(varimporSummary_CV$trait))] <- "Plant SVD: Axis 1"
+levels(varimporSummary_CV$trait)[match("p_latent2",levels(varimporSummary_CV$trait))] <- "Plant SVD: Axis 2"
+levels(varimporSummary_CV$trait)[match("p_latent3",levels(varimporSummary_CV$trait))] <- "Plant SVD: Axis 3"
+levels(varimporSummary_CV$trait)[match("f_latent1",levels(varimporSummary_CV$trait))] <- "Frugivore SVD: Axis 1"
+levels(varimporSummary_CV$trait)[match("f_latent2",levels(varimporSummary_CV$trait))] <- "Frugivore SVD: Axis 2"
+levels(varimporSummary_CV$trait)[match("f_latent3",levels(varimporSummary_CV$trait))] <- "Frugivore SVD: Axis 3"
+
+levels(varimporSummary_CV$trait)[match("Plantphy1",levels(varimporSummary_CV$trait))] <- "Plant Phylogeny: Axis 1"
+levels(varimporSummary_CV$trait)[match("Plantphy2",levels(varimporSummary_CV$trait))] <- "Plant Phylogeny: Axis 2"
+levels(varimporSummary_CV$trait)[match("Plantphy3",levels(varimporSummary_CV$trait))] <- "Plant Phylogeny: Axis 3"
+levels(varimporSummary_CV$trait)[match("Plantphy4",levels(varimporSummary_CV$trait))] <- "Plant Phylogeny: Axis 4"
+levels(varimporSummary_CV$trait)[match("FrugPhy1",levels(varimporSummary_CV$trait))] <- "Frugivore Phylogeny: Axis 1"
+levels(varimporSummary_CV$trait)[match("FrugPhy2",levels(varimporSummary_CV$trait))] <- "Frugivore Phylogeny: Axis 2"
+levels(varimporSummary_CV$trait)[match("FrugPhy3",levels(varimporSummary_CV$trait))] <- "Frugivore Phylogeny: Axis 3"
+
+levels(varimporSummary_CV$trait)[match("Frug_Mean_Gape_Size",levels(varimporSummary_CV$trait))] <- "Frugivore Gape Size"
+levels(varimporSummary_CV$trait)[match("Frug_Body_Mass",levels(varimporSummary_CV$trait))] <- "Frugivore Mass"
+levels(varimporSummary_CV$trait)[match("fruit_diameter",levels(varimporSummary_CV$trait))] <- "Fruit Diameter"
+levels(varimporSummary_CV$trait)[match("fruit_length",levels(varimporSummary_CV$trait))] <- "Fruit Length"
+levels(varimporSummary_CV$trait)[match("fruitcolor",levels(varimporSummary_CV$trait))] <- "Fruit Color"
+levels(varimporSummary_CV$trait)[match("growthform",levels(varimporSummary_CV$trait))] <- "Plant Growth Form"
+
+
+levels(varimporSummary_CV$trait)[match("LipidScore",levels(varimporSummary_CV$trait))] <- "Fruit Lipid Content (Categorical)"
+levels(varimporSummary_CV$trait)[match("FrugScore",levels(varimporSummary_CV$trait))] <- "Degree of Frugivory"
+
+
+Trio_Colors <- c("#332288ff", "#44aa99ff", "#11E0E4") #Phylo, Trait, Latent
+
+varimporSummary_CV$model <- as.factor(varimporSummary_CV$model)
+
+trio <- varimporSummary_CV %>% dplyr::filter(., model=="Trio")
+varimporSummary_CV$trait2 <- factor(varimporSummary_CV$trait, levels=trio[order(trio$avg),]$trait)
+
+#colKey <- vector(mode="character", length=nrow(varimporSummary))
+colKey <- levels(varimporSummary_CV$trait2)
+colKey[grepl("Phylogeny", colKey)==TRUE] <- Trio_Colors[1]
+colKey[grepl("SVD", colKey)==TRUE] <- Trio_Colors[3]
+colKey[grepl("#", colKey)==FALSE] <- Trio_Colors[2]
+
+#grDevices::pdf("VarImportance_ErrBars_Short_col2_withCV.pdf", width=7, height=3.5)
+ggplot(data=varimporSummary_CV, aes(y=trait2, x=avg, fill=model))+geom_col(position = position_dodge(), width = 0.9)+theme_classic()+
+  scale_fill_manual(values = alpha(c("Phy" = "#332288ff",
+                                "Traits" = "#44aa99ff",
+                                "Latent" = "#88cceeff",
+                                "PhyTraits" = "#117733ff",
+                                "TraitsLatent" = "#aa4499ff",
+                                "PhyLatent" = "#cc6677ff",
+                                "Trio" = "#ddcc77ff"
+                                ), 1.0))+
+  geom_errorbar(aes(xmin=avg-sd, xmax=avg+sd), width=.1,
+                 position=position_dodge(.9))+
+    theme(axis.text.y = element_text(colour = colKey, size = 8), legend.position = "none")+xlab("Gini Importance Score")+ylab("Variable")+scale_x_continuous(expand=c(0, 0))
+#dev.off()
+```
+\pagebreak
+![]("VarImportance_ErrBars_Short_col2_withCV.pdf")
+
+**Figure S14:** Variable importance plots for models trained on 80% training subsets, with latent features recalculated within each subset. The qualitative patterns are consistent with those observed when models are trained on the full interaction network without train–test splits (shown in Figure 2 of the main text).
+
+
+```{r, eval=FALSE, echo=FALSE}
+#Load in our previous version
+load("Supplemental_Varimport_ratios.RDA")
+
+load(file="../Data.nosync/VarImportSummary_withTT_CV.Rda")
+
+varimporSummary2 <- dplyr::rename(varimporSummary_CV, withCVavg=avg, withCVsd=sd) %>% left_join(., varimporSummary2, by=c("model", "trait"))
+
+varimporSummary2 <- varimporSummary2 %>% dplyr::group_by(model) %>% dplyr::mutate(relav_base=avg/max(avg))
+
+varimporSummary2 <- varimporSummary2 %>% dplyr::group_by(model) %>% dplyr::mutate(relav_base_cv=withCVavg/max(withCVavg), relav_cv_sd=withCVsd/max(withCVavg))
+
+
+
+#pdf("Importance_comp_CV.pdf", width=11, height=8.5)
+varimporSummary2 %>% 
+  dplyr::filter(., model %in% c("Latent", "PhyLatent", "TraitsLatent", "Trio")) %>%
+ggplot(data=., aes(x=relav_base, y=relav_base_cv, color=as.factor(class)))+
+  geom_segment(aes(x=0, y=0, xend=1, yend=1), col="black", lty=2)+
+  xlab("Relative Importance (Full Latent Space)")+
+  ylab("Relative Importance (Training Set Only)")+
+  theme_classic()+
+  geom_errorbar(aes(xmin = relav_base-1.96*relav_sd, xmax = relav_base+1.96*relav_sd), width = 0, col="darkgrey")+
+  geom_errorbar(aes(ymin = relav_base_cv-1.96*relav_cv_sd, ymax = relav_base_cv+1.96*relav_cv_sd), width = 0, col="darkgrey")+
+  geom_point(size=2, alpha=0.75)+
+  facet_wrap(~model, nrow=2)+
+  guides(color=guide_legend(title="Feature Type"))+
+  theme(legend.position = c(0.9, 0.1), legend.text=element_text(size=16), legend.title=element_text(size=16))
+#dev.off()
+```
+\pagebreak
+![]("Importance_comp_CV.pdf")
+
+**Figure S15:** Comparison of variable importance between the same models informed by latent features calculated from the entire network (x-axis) or only from 80% training subsets (y-axis). Dotted black lines represent a 1:1 line; points that fall on the line indicate that relative importance of that variable was unaffected by the cross-validation procedure.We see that the majority of features fall relatively close to the 1:1 line, including the most important variables (top right of each inset plot). 
 
 ## References
 
